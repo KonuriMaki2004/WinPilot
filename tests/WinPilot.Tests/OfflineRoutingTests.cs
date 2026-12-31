@@ -192,6 +192,8 @@ internal static class OfflineRoutingTests
         public string? BrokerInstanceId => "hud_inst_1";
         public long LastKnownLeaseEpoch => 1;
         public long LastKnownUserInputEpoch => 1;
+        private DesktopLeaseSummary? _activeLease;
+        private string? _leaseInstanceId;
         public Func<HudStatusResponse?> GuardProvider { get; set; } = () => new HudStatusResponse
         {
             Ok = true,
@@ -199,9 +201,21 @@ internal static class OfflineRoutingTests
             StateEpoch = 1
         };
 
-        public HudStatusResponse? GetStatus() => GuardProvider();
-        public HudStatusResponse? GetGuardStatus() => GuardProvider();
-        public HudStatusResponse? Send(HudCommand cmd, int timeoutMs = 300) => GuardProvider();
+        private HudStatusResponse? AttachLease(HudStatusResponse? st)
+        {
+            if (st != null && st.Ok && st.ActiveLease == null && _activeLease != null &&
+                !st.Stopped && !st.UserStopped && !st.Paused && !st.UserPaused &&
+                !st.BackgroundOnlyLock && !st.UserBackgroundOnlyLock &&
+                string.Equals(st.InstanceId, _leaseInstanceId, StringComparison.Ordinal))
+            {
+                st.ActiveLease = _activeLease;
+            }
+            return st;
+        }
+
+        public HudStatusResponse? GetStatus() => AttachLease(GuardProvider());
+        public HudStatusResponse? GetGuardStatus() => AttachLease(GuardProvider());
+        public HudStatusResponse? Send(HudCommand cmd, int timeoutMs = 300) => AttachLease(GuardProvider());
         public BrokerResponse? AcquireDesktopLease(IntPtr targetHwnd, int targetPid, string? targetProcess, int ttlMs = 3000)
         {
             var st = GuardProvider();
@@ -209,17 +223,34 @@ internal static class OfflineRoutingTests
             if (st.Stopped || st.UserStopped) return new BrokerResponse { Ok = false, BrokerInstanceId = st.InstanceId, ErrorCode = "stopped_by_user" };
             if (st.Paused || st.UserPaused) return new BrokerResponse { Ok = false, BrokerInstanceId = st.InstanceId, ErrorCode = "paused_by_user" };
             if (st.BackgroundOnlyLock || st.UserBackgroundOnlyLock) return new BrokerResponse { Ok = false, BrokerInstanceId = st.InstanceId, ErrorCode = "background_only_locked" };
+            _leaseInstanceId = st.InstanceId ?? "hud_inst_1";
+            _activeLease = new DesktopLeaseSummary
+            {
+                LeaseId = "lease_mock_1",
+                SessionId = SessionId!,
+                AgentName = AgentName,
+                LeaseEpoch = 1,
+                AcquiredUserInputEpoch = 1,
+                TargetHwndHex = targetHwnd != IntPtr.Zero ? WindowManager.FormatHwnd(targetHwnd) : null
+            };
             return new BrokerResponse
             {
                 Ok = true,
-                BrokerInstanceId = st.InstanceId ?? "hud_inst_1",
+                BrokerInstanceId = _leaseInstanceId,
                 SessionId = SessionId,
                 LeaseId = "lease_mock_1",
                 LeaseEpoch = 1,
                 UserInputEpoch = 1
             };
         }
-        public void ReleaseDesktopLease(string? leaseId) { }
+        public void ReleaseDesktopLease(string? leaseId)
+        {
+            if (string.IsNullOrWhiteSpace(leaseId) || _activeLease?.LeaseId == leaseId)
+            {
+                _activeLease = null;
+                _leaseInstanceId = null;
+            }
+        }
         public BrokerResponse? ExecuteForegroundThroughBroker(BrokerRequest request, int timeoutMs = 10000) => null;
         public void NotifyAction(string actionText, string modeLabel, RectBox? monitorBounds = null, double? dpiScale = null) { }
         public void NotifyCursorVisual(string actionText, string modeLabel, int screenX, int screenY, RectBox? highlight = null, RectBox? monitorBounds = null, double? dpiScale = null) { }
@@ -351,7 +382,7 @@ internal static class OfflineRoutingTests
                 snapshotId: snapA.SnapshotId,
                 snapshotAfter: false);
             input.OnAction = null;
-            assert(!restartBatch.Success && restartBatch.ErrorCode == "hud_restarted", $"Expected hud_restarted mid-batch, got {restartBatch.ErrorCode}");
+            assert(!restartBatch.Success && restartBatch.ErrorCode is "hud_restarted" or "broker_restarted", $"Expected hud_restarted/broker_restarted mid-batch, got {restartBatch.ErrorCode}");
             assert(input.Calls.Count == 1, $"Expected only first step before HUD restart, got {input.Calls.Count}");
         });
 

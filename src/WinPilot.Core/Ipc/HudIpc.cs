@@ -69,6 +69,7 @@ public sealed class HudClient : IHudBackend, IDisposable
     public string? BrokerInstanceId => _broker.BrokerInstanceId;
     public long LastKnownLeaseEpoch => _broker.LastKnownLeaseEpoch;
     public long LastKnownUserInputEpoch => _broker.LastKnownUserInputEpoch;
+    public bool SupportsBrokerWindowActions => Enabled && _broker.IsConnected;
 
     public bool EnsureHudRunning()
     {

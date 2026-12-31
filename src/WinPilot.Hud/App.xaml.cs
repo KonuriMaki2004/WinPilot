@@ -247,6 +247,12 @@ public partial class App : Application
                 backgroundOnlyLock: false,
                 fgCtx: fgCtx),
 
+            "focus" => ExecuteBrokerForegroundFocus(targetHwnd, abortCheck),
+
+            "restore_window" => ExecuteBrokerForegroundRestoreWindow(targetHwnd, abortCheck),
+
+            "restore_focus" => ExecuteBrokerForegroundRestoreFocus(targetHwnd, req, abortCheck),
+
             _ => new ActionResult
             {
                 Success = false,
@@ -255,6 +261,121 @@ public partial class App : Application
                 ErrorCode = "unknown_action",
                 Message = $"Unknown Broker foreground action '{act}'."
             }
+        };
+    }
+
+    private ActionResult ExecuteBrokerForegroundFocus(IntPtr targetHwnd, Func<string?> abortCheck)
+    {
+        if (abortCheck() is string code)
+        {
+            return new ActionResult
+            {
+                Success = false,
+                Action = "focus",
+                Delivery = "blocked",
+                ErrorCode = code,
+                Retryable = false,
+                TargetHwndHex = targetHwnd != IntPtr.Zero ? WindowManager.FormatHwnd(targetHwnd) : null,
+                Message = $"Broker aborted focus ({code})."
+            };
+        }
+        bool ok = targetHwnd != IntPtr.Zero && _brokerWindows != null && _brokerWindows.FocusWindow(targetHwnd);
+        return new ActionResult
+        {
+            Success = ok,
+            Action = "focus",
+            Delivery = "broker_foreground",
+            TargetHwndHex = targetHwnd != IntPtr.Zero ? WindowManager.FormatHwnd(targetHwnd) : null,
+            ErrorCode = ok ? null : "focus_failed",
+            Message = ok ? $"Focused window {WindowManager.FormatHwnd(targetHwnd)} via Broker." : "Failed to focus target window.",
+            Verification = new VerificationResult { Status = ok ? "verified" : "failed", Method = "focus_check" }
+        };
+    }
+
+    private ActionResult ExecuteBrokerForegroundRestoreWindow(IntPtr targetHwnd, Func<string?> abortCheck)
+    {
+        if (abortCheck() is string code)
+        {
+            return new ActionResult
+            {
+                Success = false,
+                Action = "restore_window",
+                Delivery = "blocked",
+                ErrorCode = code,
+                Retryable = false,
+                TargetHwndHex = targetHwnd != IntPtr.Zero ? WindowManager.FormatHwnd(targetHwnd) : null,
+                Message = $"Broker aborted window restore ({code})."
+            };
+        }
+        bool ok = targetHwnd != IntPtr.Zero && _brokerWindows != null && _brokerWindows.SetWindowState(targetHwnd, "restore");
+        return new ActionResult
+        {
+            Success = ok,
+            Action = "restore_window",
+            Delivery = "broker_foreground",
+            TargetHwndHex = targetHwnd != IntPtr.Zero ? WindowManager.FormatHwnd(targetHwnd) : null,
+            ErrorCode = ok ? null : "window_control_failed",
+            Message = ok ? $"Restored window {WindowManager.FormatHwnd(targetHwnd)} via Broker." : "Failed to restore target window.",
+            Verification = new VerificationResult { Status = ok ? "verified" : "failed", Method = "l0_delivery" }
+        };
+    }
+
+    private ActionResult ExecuteBrokerForegroundRestoreFocus(IntPtr leasedTargetHwnd, BrokerRequest req, Func<string?> abortCheck)
+    {
+        if (abortCheck() is string code)
+        {
+            return new ActionResult
+            {
+                Success = false,
+                Action = "restore_focus",
+                Delivery = "blocked",
+                ErrorCode = code,
+                Retryable = false,
+                FocusRestored = false,
+                Message = $"Broker aborted conditional focus restore ({code})."
+            };
+        }
+
+        if (_brokerWindows == null || string.IsNullOrWhiteSpace(req.RestoreHwndHex) || !WindowManager.TryParseHwnd(req.RestoreHwndHex, out IntPtr restoreHwnd) || restoreHwnd == IntPtr.Zero)
+        {
+            return new ActionResult
+            {
+                Success = false,
+                Action = "restore_focus",
+                Delivery = "blocked",
+                ErrorCode = "invalid_argument",
+                FocusRestored = false,
+                Message = "Invalid restore target window."
+            };
+        }
+
+        var curFg = _brokerWindows.GetForegroundWindowInfo();
+        bool stillOnTarget = curFg != null && curFg.Hwnd == leasedTargetHwnd;
+        bool origAlive = _brokerWindows.IsWindowAlive(restoreHwnd, req.RestorePid ?? 0);
+        if (!stillOnTarget || !origAlive)
+        {
+            return new ActionResult
+            {
+                Success = false,
+                Action = "restore_focus",
+                Delivery = "skipped",
+                ErrorCode = !stillOnTarget ? "foreground_changed" : "window_closed",
+                FocusRestored = false,
+                Message = !stillOnTarget ? "Foreground drifted from leased target; skipped focus restore." : "Original foreground window closed; skipped focus restore."
+            };
+        }
+
+        bool ok = _brokerWindows.FocusWindow(restoreHwnd);
+        return new ActionResult
+        {
+            Success = ok,
+            Action = "restore_focus",
+            Delivery = "broker_foreground",
+            TargetHwndHex = req.RestoreHwndHex,
+            FocusRestored = ok,
+            ErrorCode = ok ? null : "focus_failed",
+            Message = ok ? $"Conditionally restored focus to {req.RestoreHwndHex} via Broker." : "Failed to restore focus.",
+            Verification = new VerificationResult { Status = ok ? "verified" : "failed", Method = "focus_check" }
         };
     }
 

@@ -70,7 +70,9 @@ public sealed class BrokerRequest
     public int? LeaseTtlMs { get; set; }
     public bool AbortOnUserInput { get; set; } = true;
     // Foreground Broker-Executed Action Payload (when Broker executes foreground input authoritatively)
-    public string? InputAction { get; set; } // click, type, hotkey, scroll, drag, focus
+    public string? InputAction { get; set; } // click, type, hotkey, scroll, drag, focus, restore_focus, restore_window
+    public string? RestoreHwndHex { get; set; }
+    public int? RestorePid { get; set; }
     public int? X { get; set; }
     public int? Y { get; set; }
     public int? ToX { get; set; }

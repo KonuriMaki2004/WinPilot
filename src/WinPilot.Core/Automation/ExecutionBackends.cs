@@ -91,6 +91,7 @@ public interface IHudBackend
     BrokerResponse? AcquireDesktopLease(IntPtr targetHwnd, int targetPid, string? targetProcess, int ttlMs = BrokerIpcConstants.HardMaxDesktopLeaseMs);
     void ReleaseDesktopLease(string? leaseId);
     BrokerResponse? ExecuteForegroundThroughBroker(BrokerRequest request, int timeoutMs = 10000);
+    bool SupportsBrokerWindowActions => false;
     void NotifyAction(string actionText, string modeLabel, RectBox? monitorBounds = null, double? dpiScale = null);
     void NotifyCursorVisual(string actionText, string modeLabel, int screenX, int screenY, RectBox? highlight = null, RectBox? monitorBounds = null, double? dpiScale = null);
     void NotifyClickVisual(string actionText, string modeLabel, int screenX, int screenY, string button = "left", RectBox? highlight = null, RectBox? monitorBounds = null, double? dpiScale = null);

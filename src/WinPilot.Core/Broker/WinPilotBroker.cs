@@ -54,11 +54,8 @@ public sealed class WinPilotBroker : IDisposable
     private readonly Dictionary<string, AgentSessionRecord> _sessions = new(StringComparer.Ordinal);
     private readonly IInputOwnershipSource _ownership;
     private readonly Func<DateTime> _utcNow;
-    private readonly Func<long>? _explicitMonoMs;
+    private readonly Func<long> _monoMsProvider;
     private readonly Func<IntPtr, int, bool>? _isWindowAlive;
-    private readonly long _startTickMs = Environment.TickCount64;
-    private DateTime _lastObservedUtc;
-    private long _virtualUtcForwardMs;
     private readonly Timer? _watchdogTimer;
     private ActiveDesktopLease? _activeLease;
 
@@ -96,9 +93,8 @@ public sealed class WinPilotBroker : IDisposable
         InstanceId = Guid.NewGuid().ToString("N")[..12];
         _ownership = ownership ?? new InputOwnershipMonitor(startHooks: false);
         _utcNow = utcNowProvider ?? (() => DateTime.UtcNow);
-        _explicitMonoMs = monotonicMsProvider;
+        _monoMsProvider = monotonicMsProvider ?? (() => Environment.TickCount64);
         _isWindowAlive = isWindowAlive;
-        _lastObservedUtc = _utcNow();
         Audit = auditLogger ?? new AuditLogger();
 
         if (enableWatchdog)
@@ -108,23 +104,10 @@ public sealed class WinPilotBroker : IDisposable
     }
 
     /// <summary>
-    /// Monotonic clock immune to UTC wall-clock rollbacks (C02.rollback), while still advancing
-    /// cleanly in deterministic unit tests that fast-forward an injected utcNowProvider forward.
+    /// Pure monotonic millisecond clock (Environment.TickCount64 in production, injectable monotonicMsProvider in tests).
+    /// Completely decoupled from UTC wall clock so NTP forward/backward jumps NEVER distort Lease or Session TTLs (C02.rollback, X02, X13).
     /// </summary>
-    private long GetMonotonicMsLocked(DateTime currentUtc)
-    {
-        if (_explicitMonoMs != null)
-            return _explicitMonoMs();
-
-        long realElapsed = Math.Max(0, Environment.TickCount64 - _startTickMs);
-        double utcDelta = (currentUtc - _lastObservedUtc).TotalMilliseconds;
-        if (utcDelta > 0)
-        {
-            _virtualUtcForwardMs += (long)utcDelta;
-        }
-        _lastObservedUtc = currentUtc;
-        return Math.Max(realElapsed, _virtualUtcForwardMs);
-    }
+    private long GetMonotonicMsLocked(DateTime _) => _monoMsProvider();
 
     public string InstanceId { get; }
     public IntPtr InputTag => _ownership.InputTag;

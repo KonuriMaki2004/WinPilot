@@ -213,16 +213,54 @@ internal static class V03AcceptanceTests
         public Func<IntPtr, int, string?, int, BrokerResponse?>? LeaseProvider { get; set; }
         public Action<string?>? OnReleaseLease { get; set; }
         public int AcquireRequests { get; private set; }
-        public HudStatusResponse? GetStatus() => StatusProvider != null ? StatusProvider() : new HudStatusResponse { Ok = true, InstanceId = "brk_test_01", StateEpoch = 1, UserInputEpoch = LastKnownUserInputEpoch };
+        private DesktopLeaseSummary? _activeLease;
+        public HudStatusResponse? GetStatus() => StatusProvider != null
+            ? StatusProvider()
+            : new HudStatusResponse
+            {
+                Ok = true,
+                InstanceId = "brk_test_01",
+                StateEpoch = 1,
+                UserInputEpoch = LastKnownUserInputEpoch,
+                ActiveLease = _activeLease
+            };
         public HudStatusResponse? GetGuardStatus() => GetStatus();
         public HudStatusResponse? Send(HudCommand cmd, int timeoutMs = 300) => GetStatus();
         public BrokerResponse? AcquireDesktopLease(IntPtr targetHwnd, int targetPid, string? targetProcess, int ttlMs = 3000)
         {
             AcquireRequests++;
-            if (LeaseProvider != null) return LeaseProvider(targetHwnd, targetPid, targetProcess, ttlMs);
+            if (LeaseProvider != null)
+            {
+                var resp = LeaseProvider(targetHwnd, targetPid, targetProcess, ttlMs);
+                if (resp != null && resp.Ok && !string.IsNullOrWhiteSpace(resp.LeaseId))
+                {
+                    _activeLease = new DesktopLeaseSummary
+                    {
+                        LeaseId = resp.LeaseId,
+                        SessionId = resp.SessionId ?? SessionId ?? string.Empty,
+                        AgentName = AgentName,
+                        LeaseEpoch = resp.LeaseEpoch,
+                        AcquiredUserInputEpoch = resp.UserInputEpoch
+                    };
+                }
+                return resp;
+            }
+            _activeLease = new DesktopLeaseSummary
+            {
+                LeaseId = "lease_simple_1",
+                SessionId = SessionId ?? string.Empty,
+                AgentName = AgentName,
+                LeaseEpoch = 7,
+                AcquiredUserInputEpoch = LastKnownUserInputEpoch
+            };
             return new BrokerResponse { Ok = true, BrokerInstanceId = "brk_test_01", SessionId = SessionId, LeaseId = "lease_simple_1", LeaseEpoch = 7, UserInputEpoch = LastKnownUserInputEpoch };
         }
-        public void ReleaseDesktopLease(string? leaseId) => OnReleaseLease?.Invoke(leaseId);
+        public void ReleaseDesktopLease(string? leaseId)
+        {
+            if (string.IsNullOrWhiteSpace(leaseId) || _activeLease?.LeaseId == leaseId)
+                _activeLease = null;
+            OnReleaseLease?.Invoke(leaseId);
+        }
         public BrokerResponse? ExecuteForegroundThroughBroker(BrokerRequest request, int timeoutMs = 10000) => null;
         public void NotifyAction(string actionText, string modeLabel, RectBox? monitorBounds = null, double? dpiScale = null) { }
         public void NotifyCursorVisual(string actionText, string modeLabel, int screenX, int screenY, RectBox? highlight = null, RectBox? monitorBounds = null, double? dpiScale = null) { }
@@ -540,8 +578,9 @@ internal static class V03AcceptanceTests
         run("C02-C05: Broker enforces expired lease rejection, dual-agent contention, restart invalidation & immutable user locks", () =>
         {
             var now = DateTime.UtcNow;
+            long monoMs = 1000;
             var ownership = new FakeOwnershipSource();
-            using var broker = new WinPilotBroker(ownership, () => now, enableWatchdog: false);
+            using var broker = new WinPilotBroker(ownership, () => now, enableWatchdog: false, monotonicMsProvider: () => monoMs);
 
             var regGemini = broker.RegisterSession("Gemini", "gemini", 0, 0, attachOsProcessExitWatch: false);
             var regBaiXu = broker.RegisterSession("白序", null, 0, 0, attachOsProcessExitWatch: false);
@@ -565,7 +604,8 @@ internal static class V03AcceptanceTests
                 TargetPid = 101
             };
 
-            // C02: Simulate MCP suspended past TTL (1000ms) -> old token hard-rejected by Broker executor!
+            // C02: Simulate MCP suspended past monotonic TTL (1000ms) -> old token hard-rejected by Broker executor!
+            monoMs += 1500;
             now = now.AddMilliseconds(1500);
             int executed = 0;
             var execDenied = broker.ExecuteForegroundAuthoritative(staleToken, "click", () => { executed++; return new ActionResult { Success = true }; });
@@ -911,6 +951,210 @@ internal static class V03AcceptanceTests
             assert(seqBatch.Success && seqCap.LastAfterSeq == 3,
                 $"B04.binding: snapshotAfter for Window A must use Window A seq=3 (not Window B seq=900), got {seqCap.LastAfterSeq}");
         });
+
+        await runAsync("Round-2 Boundary Regressions (X02-X07, X09, X12, X13 & Broker-Executed Focus/Restore)", async () =>
+        {
+            // 1. X02.clockCorrection & X13.clockWatchdog: UTC +5s before lease then -60s after lease -> monotonic lease STILL expires!
+            foreach (bool enableWatchdog in new[] { false, true })
+            {
+                int utcOffsetMs = 0;
+                using var clkBroker = new WinPilotBroker(
+                    new FakeOwnershipSource(),
+                    utcNowProvider: () => DateTime.UtcNow.AddMilliseconds(Volatile.Read(ref utcOffsetMs)),
+                    enableWatchdog: enableWatchdog);
+                var reg = clkBroker.RegisterSession("BaiXu", null, 0, 0, attachOsProcessExitWatch: false);
+                Volatile.Write(ref utcOffsetMs, 5000);
+                var lease = clkBroker.AcquireDesktopLease(reg.SessionId!, clkBroker.InstanceId, new IntPtr(42), 71, "Review", 300);
+                assert(lease.Ok, $"Clock test (watchdog={enableWatchdog}) lease acquire");
+                Volatile.Write(ref utcOffsetMs, -55000);
+                await Task.Delay(420);
+                var tok = new ExecutionAuthorityToken
+                {
+                    BrokerInstanceId = clkBroker.InstanceId, SessionId = reg.SessionId!,
+                    LeaseId = lease.LeaseId!, LeaseEpoch = lease.LeaseEpoch,
+                    CapturedUserInputEpoch = lease.UserInputEpoch, TargetHwnd = new IntPtr(42), TargetPid = 71
+                };
+                int calls = 0;
+                var exec = clkBroker.ExecuteForegroundAuthoritative(tok, "click", () => { calls++; return new ActionResult { Success = true }; });
+                assert(!exec.Success && calls == 0 && exec.ErrorCode == "lease_expired",
+                    $"X02/X13 (watchdog={enableWatchdog}): +5s then -60s UTC must still expire monotonically, got ok={exec.Success}, code={exec.ErrorCode}");
+            }
+
+            // 2. X03.expiredRestore & X05.bgRestore: Expired batch lease or BG-lock during last step MUST NOT restore focus!
+            using (var b = new WinPilotBroker(new FakeOwnershipSource(), enableWatchdog: false))
+            {
+                var wins = new SimpleFocusWindowBackend();
+                wins.Add(41, 70, "Original", "Orig", fg: true);
+                wins.Add(42, 71, "Review", "Rev", fg: false);
+                var reg = b.RegisterSession("BaiXu", null, 0, 0, attachOsProcessExitWatch: false);
+                var hud = new BrokerBackedHud(b, reg.SessionId!, "BaiXu");
+                var input = new NoopInput();
+                var s = new PilotSession(wins, new NoopCapture(), new NoopUia(), input, hud);
+
+                // X03: TTL=250ms, step DelayAfterMs=400ms -> lease expired -> FocusRestored MUST be false!
+                var x03 = await s.ExecuteBatchAsync(
+                    [new BatchStep { Action = "click", X = 8, Y = 8, DelayAfterMs = 400 }],
+                    window: "Review", snapshotAfter: false,
+                    focusPolicy: new FocusPolicy { Scope = "batch", Restore = "if_safe", MaxLeaseMs = 250 });
+                assert(x03.FocusRestored == false && wins.FocusHistory.Count == 1,
+                    $"X03.expiredRestore: expected 1 focus call & FocusRestored=false, got calls={wins.FocusHistory.Count}, restored={x03.FocusRestored}");
+
+                // X05: User toggles BackgroundOnlyLock during last step -> FocusRestored MUST be false!
+                wins.FocusHistory.Clear();
+                wins.FocusWindow(new IntPtr(41));
+                wins.FocusHistory.Clear();
+                input.BeforeStep = () => b.TriggerUserBackgroundLockToggle();
+                var x05 = await s.ExecuteBatchAsync(
+                    [new BatchStep { Action = "click", X = 8, Y = 8, DelayAfterMs = 0 }],
+                    window: "Review", snapshotAfter: false,
+                    focusPolicy: new FocusPolicy { Scope = "batch", Restore = "if_safe", MaxLeaseMs = 2000 });
+                input.BeforeStep = null;
+                assert(x05.FocusRestored == false && wins.FocusHistory.Count == 1,
+                    $"X05.bgRestore: expected 1 focus call & FocusRestored=false, got calls={wins.FocusHistory.Count}, restored={x05.FocusRestored}");
+            }
+
+            // 3. X06.snapshotBusy, X07.snapshotPaused, X09.snapshotNormal: Minimized window SnapshotAsync enforces lease & single-agent pause!
+            foreach (var sc in new[] { "otherAgent", "paused", "normal" })
+            {
+                using var b = new WinPilotBroker(new FakeOwnershipSource(), enableWatchdog: false);
+                var wins = new SimpleFocusWindowBackend();
+                wins.Add(41, 70, "Original", "Orig", fg: true);
+                var wMin = wins.Add(42, 71, "Review", "Rev", fg: false);
+                wMin.IsMinimized = true;
+                var reg = b.RegisterSession("BaiXu", null, 0, 0, attachOsProcessExitWatch: false);
+                var hud = new BrokerBackedHud(b, reg.SessionId!, "BaiXu");
+                string? holderDuringRestore = null;
+                int restoreCount = 0;
+                var tracedWins = new InterceptingWindowBackend(wins, () =>
+                {
+                    restoreCount++;
+                    holderDuringRestore = b.BuildStatusSnapshot().ActiveLease?.AgentName;
+                });
+
+                if (sc == "otherAgent")
+                {
+                    var rGem = b.RegisterSession("Gemini", "gemini", 0, 0, attachOsProcessExitWatch: false);
+                    assert(b.AcquireDesktopLease(rGem.SessionId!, b.InstanceId, new IntPtr(41), 70, "Original", 3000).Ok, "Rival lease");
+                }
+                else if (sc == "paused")
+                {
+                    b.TriggerUserAgentPauseToggle(reg.SessionId!);
+                }
+
+                var s = new PilotSession(tracedWins, new NoopCapture(), new NoopUia(), new NoopInput(), hud);
+                var snap = await s.SnapshotAsync(new SnapshotOptions { Window = "Review", IncludeUia = false, IncludeOcr = "never", IncludeScreenshot = true, Annotate = false });
+                if (sc == "normal")
+                {
+                    assert(snap.Success && restoreCount == 1 && holderDuringRestore == "BaiXu" && b.BuildStatusSnapshot().ActiveLease == null,
+                        $"X09.snapshotNormal: expected 1 leased restore by BaiXu then released, count={restoreCount}, holder={holderDuringRestore}");
+                }
+                else
+                {
+                    assert(!snap.Success && restoreCount == 0,
+                        $"X06/X07 ({sc}): minimized restore MUST be blocked, got success={snap.Success}, restoreCount={restoreCount}, code={snap.ErrorCode}");
+                }
+            }
+
+            // 4. X04.staleStep & X12.pipeHandoff + Broker-Executed Atomic Focus/Restore over real private v2 pipe!
+            string pipe = $"WinPilot.Broker.X12.{Guid.NewGuid():N}";
+            using (var b = new WinPilotBroker(new FakeOwnershipSource(), enableWatchdog: true))
+            {
+                var wins = new SimpleFocusWindowBackend();
+                wins.Add(41, 70, "Original", "A", fg: true);
+                wins.Add(42, 71, "Review", "B", fg: false);
+
+                using var srv = new BrokerPipeServer(b, (req, tok, abortCheck) =>
+                {
+                    if (abortCheck() is string code) return new ActionResult { Success = false, Action = req.InputAction ?? "focus", ErrorCode = code };
+                    if (req.InputAction == "focus")
+                    {
+                        bool ok = wins.FocusWindow(tok.TargetHwnd);
+                        return new ActionResult { Success = ok, Action = "focus", Delivery = "broker_foreground" };
+                    }
+                    if (req.InputAction == "restore_focus" && !string.IsNullOrWhiteSpace(req.RestoreHwndHex) && WindowManager.TryParseHwnd(req.RestoreHwndHex, out var rh))
+                    {
+                        bool ok = wins.ForegroundHwnd == tok.TargetHwnd && wins.FocusWindow(rh);
+                        return new ActionResult { Success = ok, Action = "restore_focus", Delivery = "broker_foreground", FocusRestored = ok };
+                    }
+                    return new ActionResult { Success = true, Action = req.InputAction ?? "noop" };
+                }, pipeName: pipe);
+                srv.Start();
+                await Task.Delay(40);
+
+                using var oldClient = new BrokerClient(pipe) { AgentName = "BaiXu" };
+                using var nextClient = new BrokerClient(pipe) { AgentName = "Gemini" };
+                assert(oldClient.TryEnsureConnected(1000) && nextClient.TryEnsureConnected(1000), "Both private v2 clients connected");
+
+                var hud = new BrokerBackedHud(b, oldClient.SessionId!, "BaiXu", oldClient, supportsBrokerWindowActions: true);
+                var s = new PilotSession(wins, new NoopCapture(), new NoopUia(), new NoopInput(), hud);
+
+                var pending = s.ExecuteBatchAsync(
+                    [new BatchStep { Action = "focus", DelayAfterMs = 600 }, new BatchStep { Action = "focus", DelayAfterMs = 0 }],
+                    window: "Review", snapshotAfter: false,
+                    focusPolicy: new FocusPolicy { Scope = "step", Restore = "never", MaxLeaseMs = 250 });
+
+                await Task.Delay(50);
+                assert(wins.FocusHistory.Count == 1 && wins.ForegroundHwnd == new IntPtr(42), "Step 1 focused 42 under live lease");
+                assert(nextClient.AcquireLease(new IntPtr(41), 70, "Original", 3000)?.ErrorCode == "lease_busy", "Rival blocked before expiry");
+
+                await Task.Delay(320); // > 250ms TTL
+                var succ = nextClient.AcquireLease(new IntPtr(41), 70, "Original", 3000);
+                assert(succ?.Ok == true, "Gemini acquires after BaiXu lease expired");
+                wins.FocusWindow(new IntPtr(41));
+
+                var oldResult = await pending;
+                var liveSt = nextClient.Send(new BrokerRequest { Type = "get_status" })?.Status;
+                assert(!oldResult.Success && wins.ForegroundHwnd == new IntPtr(41) && liveSt?.ActiveLease?.SessionId == nextClient.SessionId,
+                    $"X12.pipeHandoff: old batch must fail without touching fg=41, success={oldResult.Success}, code={oldResult.ErrorCode}, fg={wins.ForegroundHwnd}, owner={liveSt?.ActiveLease?.AgentName}");
+            }
+        });
+    }
+
+    private sealed class InterceptingWindowBackend(SimpleFocusWindowBackend inner, Action onRestore) : IWindowBackend
+    {
+        public List<WindowInfoModel> ListWindows(bool includeMinimized = true, string? filter = null) => inner.ListWindows(includeMinimized, filter);
+        public WindowInfoModel? ResolveWindow(string? selector) => inner.ResolveWindow(selector);
+        public WindowInfoModel? BuildWindowInfo(IntPtr hWnd) => inner.BuildWindowInfo(hWnd);
+        public WindowInfoModel? GetForegroundWindowInfo() => inner.GetForegroundWindowInfo();
+        public bool IsWindowAlive(IntPtr hWnd, int expectedProcessId = 0) => inner.IsWindowAlive(hWnd, expectedProcessId);
+        public bool FocusWindow(IntPtr hWnd) => inner.FocusWindow(hWnd);
+        public bool SetWindowState(IntPtr hWnd, string state)
+        {
+            if (state == "restore") onRestore();
+            return inner.SetWindowState(hWnd, state);
+        }
+        public bool MoveResizeWindow(IntPtr hWnd, int x, int y, int width, int height) => inner.MoveResizeWindow(hWnd, x, y, width, height);
+        public (bool ok, int pid, string message) LaunchApp(string target, string? arguments = null, bool background = false) => inner.LaunchApp(target, arguments, background);
+    }
+
+    private sealed class BrokerBackedHud(WinPilotBroker broker, string sessionId, string agentName, BrokerClient? pipe = null, bool supportsBrokerWindowActions = false) : IHudBackend
+    {
+        public string AgentName { get; set; } = agentName;
+        public string CursorTheme { get; set; } = CursorThemeResolver.Resolve(agentName);
+        public string? LanguageOverride { get; set; }
+        public bool Enabled { get; set; } = true;
+        public string? SessionId => sessionId;
+        public string? BrokerInstanceId => broker.InstanceId;
+        public long LastKnownLeaseEpoch => broker.LeaseEpoch;
+        public long LastKnownUserInputEpoch => broker.UserInputEpoch;
+        public bool SupportsBrokerWindowActions => supportsBrokerWindowActions;
+        public HudStatusResponse? GetStatus() => pipe != null ? pipe.Send(new BrokerRequest { Type = "get_status" })?.Status : broker.BuildStatusSnapshot();
+        public HudStatusResponse? GetGuardStatus() => GetStatus();
+        public HudStatusResponse? Send(HudCommand cmd, int timeoutMs = 300) => GetStatus();
+        public BrokerResponse? AcquireDesktopLease(IntPtr h, int pid, string? proc, int ttlMs = 3000)
+            => pipe != null ? pipe.AcquireLease(h, pid, proc, ttlMs) : broker.AcquireDesktopLease(sessionId, broker.InstanceId, h, pid, proc, ttlMs);
+        public void ReleaseDesktopLease(string? leaseId)
+        {
+            if (pipe != null) pipe.ReleaseLease(leaseId);
+            else broker.ReleaseDesktopLease(sessionId, leaseId, broker.InstanceId);
+        }
+        public BrokerResponse? ExecuteForegroundThroughBroker(BrokerRequest request, int timeoutMs = 10000)
+            => pipe != null ? pipe.ExecuteForegroundInput(request, timeoutMs) : null;
+        public void NotifyAction(string actionText, string modeLabel, RectBox? monitorBounds = null, double? dpiScale = null) { }
+        public void NotifyCursorVisual(string actionText, string modeLabel, int screenX, int screenY, RectBox? highlight = null, RectBox? monitorBounds = null, double? dpiScale = null) { }
+        public void NotifyClickVisual(string actionText, string modeLabel, int screenX, int screenY, string button = "left", RectBox? highlight = null, RectBox? monitorBounds = null, double? dpiScale = null) { }
+        public void AnimateVirtualCursor(int screenX, int screenY, RectBox? highlight = null) { }
+        public void PlayClickRipple(int screenX, int screenY, string button = "left", RectBox? highlight = null) { }
     }
 
     private sealed class RecordingSeqCapture : ICaptureBackend
