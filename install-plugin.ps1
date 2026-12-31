@@ -1,18 +1,31 @@
 param(
     [string]$AgentName = "Gemini",
-    [string]$Configuration = "Release"
+    [string]$Configuration = "Release",
+    [switch]$ForceBuild
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-Write-Host "[1/4] Building WinPilot ($Configuration)..." -ForegroundColor Cyan
-dotnet build "$RepoRoot\WinPilot.sln" -c $Configuration
-if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit code $LASTEXITCODE" }
+$PrebuiltBinDir = Join-Path $RepoRoot "bin"
+$SolutionPath = Join-Path $RepoRoot "WinPilot.sln"
+$UsePrebuilt = (-not $ForceBuild) -and (Test-Path (Join-Path $PrebuiltBinDir "winpilot.exe"))
 
-$BuildOutDir = Join-Path $RepoRoot "src\WinPilot\bin\$Configuration\net9.0-windows10.0.19041.0"
-if (-not (Test-Path (Join-Path $BuildOutDir "winpilot.exe"))) {
-    throw "Build succeeded but winpilot.exe was not found in $BuildOutDir"
+if ($UsePrebuilt) {
+    Write-Host "[1/4] Detected prebuilt WinPilot binaries in $PrebuiltBinDir (skipping dotnet build)..." -ForegroundColor Cyan
+    $BuildOutDir = $PrebuiltBinDir
+} else {
+    if (-not (Test-Path $SolutionPath)) {
+        throw "Neither prebuilt bin\winpilot.exe nor WinPilot.sln was found in $RepoRoot"
+    }
+    Write-Host "[1/4] Building WinPilot ($Configuration)..." -ForegroundColor Cyan
+    dotnet build $SolutionPath -c $Configuration
+    if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit code $LASTEXITCODE" }
+
+    $BuildOutDir = Join-Path $RepoRoot "src\WinPilot\bin\$Configuration\net9.0-windows10.0.19041.0"
+    if (-not (Test-Path (Join-Path $BuildOutDir "winpilot.exe"))) {
+        throw "Build succeeded but winpilot.exe was not found in $BuildOutDir"
+    }
 }
 
 $TargetPluginDir = Join-Path $env:USERPROFILE ".gemini\config\plugins\winpilot"

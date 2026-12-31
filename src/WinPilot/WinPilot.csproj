@@ -13,8 +13,8 @@
     <ProjectReference Include="..\WinPilot.Core\WinPilot.Core.csproj" />
     <ProjectReference Include="..\WinPilot.Hud\WinPilot.Hud.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
-  <!-- Copy WinPilot.Hud binaries alongside winpilot.exe so auto-launch always finds it -->
-  <Target Name="CopyHudSidecar" AfterTargets="Build">
+  <!-- Copy WinPilot.Hud binaries alongside winpilot.exe for standard builds (skipped during RID-specific publish into a shared folder) -->
+  <Target Name="CopyHudSidecar" AfterTargets="Build" Condition="'$(RuntimeIdentifier)' == ''">
     <ItemGroup>
       <HudFiles Include="..\WinPilot.Hud\bin\$(Configuration)\$(TargetFramework)\WinPilot.Hud.*" />
     </ItemGroup>
