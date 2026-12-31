@@ -54,9 +54,11 @@ WinPilot keeps an **independent Virtual AI Cursor** on the overlay while minimiz
 
 ## Safety & User Control Guardrails
 
-- The user can toggle **`仅后台`**, click **`暂停`**, click **`停止`**, or press global hotkey **`Ctrl+Alt+Esc`** at any moment.
+- The user can toggle **`仅后台` / BG Only**, click **`暂停` / Pause**, click **`停止` / Stop**, or press global hotkey **`Ctrl+Alt+Esc`** at any moment.
+- User-triggered locks (`userPaused`, `userStopped`, `userBackgroundOnlyLock`) are authoritative and **cannot be cleared by MCP/IPC commands** — only the user can resume or unlock on the HUD.
+- All mutating paths (including `winpilot_window_control`, `focus`, and `winpilot_batch`) pass through a unified **fail-closed** guard: if the HUD safety channel is unavailable (`hud_unavailable`) or restarted mid-batch (`hud_restarted`), or if an explicit `window` selector is missing (`window_not_found`) or conflicts with `snapshotId` (`target_conflict`), WinPilot aborts cleanly instead of falling back to another window or full screen.
 - If a tool returns `paused_by_user` or `stopped_by_user`, **stop immediately** and inform the user — never retry in a loop.
-- If a tool returns `background_only_locked`, explain which control needs foreground input and ask whether they want to unlock `仅后台` on the HUD.
+- If a tool returns `verification.status == "unknown"`, **re-observe first** instead of blindly re-clicking.
 - Never submit forms, send messages, delete data, purchase items, or pass `allowSystemShortcut: true` for `Alt+F4` / `Win+L` unless explicitly instructed by the user.
 
 ## CLI Fallback Reference

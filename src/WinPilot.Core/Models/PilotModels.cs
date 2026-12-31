@@ -16,6 +16,14 @@ public readonly record struct RectBox(int X, int Y, int Width, int Height)
     public RectBox Offset(int dx, int dy) => new(X + dx, Y + dy, Width, Height);
 }
 
+public sealed record TargetBinding(
+    IntPtr Hwnd,
+    string HwndHex,
+    int ProcessId,
+    string ProcessName,
+    string Title
+);
+
 public sealed class MonitorInfoModel
 {
     public int Index { get; set; }
@@ -42,6 +50,8 @@ public sealed class WindowInfoModel
     public bool IsDialog { get; set; }
     public string? OwnerHwndHex { get; set; }
     public int MonitorIndex { get; set; }
+
+    public TargetBinding ToBinding() => new(Hwnd, HwndHex, ProcessId, ProcessName, Title);
 }
 
 public sealed class UiElementInfo
@@ -89,9 +99,12 @@ public sealed class SnapshotOptions
 
 public sealed class SnapshotResult
 {
+    public bool Success { get; set; } = true;
+    public string? ErrorCode { get; set; }
+    public string? ErrorMessage { get; set; }
     public string SnapshotId { get; set; } = string.Empty;
     public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
-    public string CaptureMethod { get; set; } = string.Empty; // "wgc" | "printwindow" | "screen_bitblt"
+    public string CaptureMethod { get; set; } = string.Empty; // "wgc" | "printwindow" | "screen_bitblt" | "none"
     public WindowInfoModel? TargetWindow { get; set; }
     public RectBox? TargetWindowBoundsAtCapture { get; set; }
     public RectBox CaptureBoundsScreen { get; set; }
@@ -111,16 +124,36 @@ public sealed class SnapshotResult
     public long ElapsedMs { get; set; }
 }
 
+public sealed class ExpectSpec
+{
+    public string Kind { get; set; } = string.Empty; // "toggle_state" | "value_equals" | "value_contains" | "text_appears" | "window_title_contains" | "focus_gained"
+    [JsonPropertyName("equals")]
+    public string? EqualsValue { get; set; }
+    public string? Text { get; set; }
+    public int TimeoutMs { get; set; } = 1200;
+}
+
+public sealed class VerificationResult
+{
+    public string Status { get; set; } = "not_requested"; // "not_requested" | "verified" | "failed" | "unknown" | "unsupported"
+    public string? Method { get; set; }
+    public string? Detail { get; set; }
+    public long ElapsedMs { get; set; }
+}
+
 public sealed class ActionResult
 {
     public bool Success { get; set; }
     public string Action { get; set; } = string.Empty;
-    public string Delivery { get; set; } = string.Empty; // "background_uia" | "background_postmessage" | "foreground_micro_takeover" | "foreground_direct" | "blocked" | "paused"
+    public string Delivery { get; set; } = string.Empty; // "background_uia" | "background_postmessage" | "foreground_micro_takeover" | "foreground_direct" | "blocked" | "paused" | "error"
     public string Message { get; set; } = string.Empty;
     public string? ErrorCode { get; set; }
+    public string? SuspectedCause { get; set; }
+    public string? TargetHwndHex { get; set; }
     public int? TargetScreenX { get; set; }
     public int? TargetScreenY { get; set; }
     public RectBox? HighlightRectScreen { get; set; }
+    public VerificationResult? Verification { get; set; }
     public long ElapsedMs { get; set; }
 }
 
@@ -144,6 +177,8 @@ public sealed class BatchStep
     public int TimeoutMs { get; set; } = 5000;
     public string? WaitForText { get; set; }
     public bool AllowSystemShortcut { get; set; }
+    public string? Verify { get; set; } // "auto" | "l0" | "l1" | "none"
+    public ExpectSpec? Expect { get; set; }
 }
 
 public sealed class BatchResult
@@ -151,6 +186,9 @@ public sealed class BatchResult
     public bool Success { get; set; }
     public int CompletedSteps { get; set; }
     public int TotalSteps { get; set; }
+    public string? ErrorCode { get; set; }
+    public string? Message { get; set; }
+    public string? BoundWindowHwndHex { get; set; }
     public List<ActionResult> StepResults { get; set; } = new();
     public SnapshotResult? FinalSnapshot { get; set; }
     public long ElapsedMs { get; set; }
@@ -158,7 +196,7 @@ public sealed class BatchResult
 
 public sealed class HudCommand
 {
-    public string Type { get; set; } = string.Empty; // show, hide, status_update, cursor_move, click_ripple, highlight, pause, resume, stop, set_agent, set_mode, get_status, shutdown
+    public string Type { get; set; } = string.Empty; // show, hide, status_update, cursor_move, click_ripple, highlight, pause, resume, stop, set_agent, set_mode, set_language, get_status, shutdown
     public string? AgentName { get; set; }
     public string? ActionText { get; set; }
     public string? ModeLabel { get; set; } // "background" | "auto" | "foreground"
@@ -175,11 +213,19 @@ public sealed class HudCommand
 
 public sealed class HudStatusResponse
 {
-    public bool Ok { get; set; } = true;
+    // Fail-closed default: MUST be explicitly set to true by a live HUD response!
+    public bool Ok { get; set; } = false;
+    public string? InstanceId { get; set; }
+    public long StateEpoch { get; set; }
+    public string? ErrorCode { get; set; }
+    public string? Message { get; set; }
     public bool Visible { get; set; }
     public bool Paused { get; set; }
     public bool Stopped { get; set; }
     public bool BackgroundOnlyLock { get; set; }
+    public bool UserPaused { get; set; }
+    public bool UserStopped { get; set; }
+    public bool UserBackgroundOnlyLock { get; set; }
     public string AgentName { get; set; } = "Gemini";
     public string ActionText { get; set; } = string.Empty;
     public string ModeLabel { get; set; } = "auto";

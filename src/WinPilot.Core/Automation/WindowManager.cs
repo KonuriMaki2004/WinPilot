@@ -4,7 +4,7 @@ using WinPilot.Core.Native;
 
 namespace WinPilot.Core.Automation;
 
-public sealed class WindowManager
+public sealed class WindowManager : IWindowBackend
 {
     private static readonly HashSet<string> IgnoredClasses = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -132,6 +132,23 @@ public sealed class WindowManager
         }
 
         return null;
+    }
+
+    public WindowInfoModel? GetForegroundWindowInfo()
+    {
+        IntPtr fg = Win32.GetForegroundWindow();
+        return fg != IntPtr.Zero ? BuildWindowInfo(fg) : null;
+    }
+
+    public bool IsWindowAlive(IntPtr hWnd, int expectedProcessId = 0)
+    {
+        if (hWnd == IntPtr.Zero || !Win32.IsWindow(hWnd)) return false;
+        if (expectedProcessId > 0)
+        {
+            Win32.GetWindowThreadProcessId(hWnd, out uint pid);
+            if ((int)pid != expectedProcessId) return false;
+        }
+        return true;
     }
 
     public WindowInfoModel? BuildWindowInfo(IntPtr hWnd)

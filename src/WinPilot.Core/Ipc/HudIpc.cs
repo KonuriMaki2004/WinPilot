@@ -4,6 +4,7 @@ using System.IO;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
+using WinPilot.Core.Automation;
 using WinPilot.Core.Localization;
 using WinPilot.Core.Models;
 
@@ -15,7 +16,7 @@ public static class HudIpcConstants
     public const string MutexName = @"Global\WinPilot.Hud.SingleInstance.v1";
 }
 
-public sealed class HudClient
+public sealed class HudClient : IHudBackend
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -74,7 +75,7 @@ public sealed class HudClient
         }
         catch
         {
-            // HUD is best-effort; never crash automation if HUD fails to launch.
+            // HUD launch failure will be caught fail-closed by GetGuardStatus()
         }
         return false;
     }
@@ -83,10 +84,15 @@ public sealed class HudClient
     {
         if (!Enabled)
         {
+            // Even when --no-hud is set, check if a live HUD already holds user locks
+            var live = TrySend(new HudCommand { Type = "get_status" }, 40);
+            if (live != null) return live;
+
             var loc = AppLocaleResolver.Resolve();
             return new HudStatusResponse
             {
                 Ok = true,
+                InstanceId = "headless",
                 Visible = false,
                 AgentName = AgentName,
                 Language = loc.Tag,
@@ -94,10 +100,56 @@ public sealed class HudClient
             };
         }
 
-        // Fast timeout so GetStatus never drags clicks/actions if HUD is absent
-        var resp = TrySend(new HudCommand { Type = "get_status" }, _hudKnownAlive ? 150 : 60);
+        var resp = TrySend(new HudCommand { Type = "get_status" }, _hudKnownAlive ? 150 : 90);
         if (resp != null) _hudKnownAlive = true;
         return resp;
+    }
+
+    /// <summary>
+    /// Authoritative fail-closed safety guard check used before every mutating action.
+    /// - When HUD is enabled: verifies live HUD connectivity (auto-launching once if not started yet);
+    ///   returns null if HUD is unreachable, returned EOF, empty JSON, or Ok != true.
+    /// - When --no-hud is explicitly configured: still probes any running HUD instance so a new
+    ///   --no-hud process can NEVER bypass an active user emergency stop or background-only lock.
+    /// </summary>
+    public HudStatusResponse? GetGuardStatus()
+    {
+        if (!Enabled)
+        {
+            var live = TrySend(new HudCommand { Type = "get_status" }, 40);
+            if (live != null) return live;
+
+            var loc = AppLocaleResolver.Resolve();
+            return new HudStatusResponse
+            {
+                Ok = true,
+                InstanceId = "headless",
+                Visible = false,
+                AgentName = AgentName,
+                Language = loc.Tag,
+                LanguageSource = loc.Source
+            };
+        }
+
+        var resp = TrySend(new HudCommand { Type = "get_status" }, _hudKnownAlive ? 150 : 90);
+        if (resp != null)
+        {
+            _hudKnownAlive = true;
+            return resp;
+        }
+
+        if (!_hudKnownAlive && EnsureHudRunning())
+        {
+            resp = TrySend(new HudCommand { Type = "get_status" }, 250);
+            if (resp != null)
+            {
+                _hudKnownAlive = true;
+                return resp;
+            }
+        }
+
+        // Fail-closed: HUD is enabled but unreachable / broken / EOF
+        return null;
     }
 
     public HudStatusResponse? Send(HudCommand cmd, int timeoutMs = 300)
@@ -126,7 +178,7 @@ public sealed class HudClient
 
     /// <summary>
     /// Enqueues a non-blocking visual HUD update on a dedicated single-consumer background worker
-    /// so HUD pipe IPC and cold-start never add latency to snapshots, clicks, or typing.
+    /// so HUD pipe IPC never adds latency to snapshots, clicks, or typing.
     /// </summary>
     public void SendAsyncFireAndForget(HudCommand cmd)
     {
@@ -135,7 +187,6 @@ public sealed class HudClient
         if (string.IsNullOrEmpty(cmd.Language) && !string.IsNullOrWhiteSpace(LanguageOverride))
             cmd.Language = LanguageOverride;
 
-        // Keep queue bounded so stale animations never pile up
         while (_asyncQueue.Count >= 8)
             _asyncQueue.TryDequeue(out _);
 
@@ -230,6 +281,26 @@ public sealed class HudClient
         });
     }
 
+    /// <summary>
+    /// Validates a raw JSON line received from the HUD named pipe strictly (fail-closed).
+    /// Rejects EOF/empty lines, invalid JSON, empty "{}" objects, Ok != true, or missing InstanceId.
+    /// </summary>
+    public static HudStatusResponse? ParseStrictHudResponse(string? line)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return null;
+        try
+        {
+            var resp = JsonSerializer.Deserialize<HudStatusResponse>(line, JsonOpts);
+            if (resp == null || !resp.Ok || string.IsNullOrWhiteSpace(resp.InstanceId))
+                return null;
+            return resp;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private void EnsureWorkerRunning()
     {
         if (_workerStarted) return;
@@ -269,7 +340,7 @@ public sealed class HudClient
     {
         try
         {
-            using var cts = new CancellationTokenSource(Math.Max(50, timeoutMs));
+            using var cts = new CancellationTokenSource(Math.Max(40, timeoutMs));
             using var pipe = new NamedPipeClientStream(".", HudIpcConstants.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
             pipe.ConnectAsync(cts.Token).GetAwaiter().GetResult();
 
@@ -280,8 +351,7 @@ public sealed class HudClient
             writer.WriteLineAsync(json.AsMemory(), cts.Token).GetAwaiter().GetResult();
 
             string? line = reader.ReadLineAsync(cts.Token).AsTask().GetAwaiter().GetResult();
-            if (string.IsNullOrWhiteSpace(line)) return new HudStatusResponse { Ok = true };
-            return JsonSerializer.Deserialize<HudStatusResponse>(line, JsonOpts);
+            return ParseStrictHudResponse(line);
         }
         catch
         {

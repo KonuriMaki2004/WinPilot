@@ -104,9 +104,9 @@ internal static class Program
                     };
 
                     var snap = await session.SnapshotAsync(snapOpts);
-                    session.SaveCliCache();
+                    if (snap.Success) session.SaveCliCache();
                     PrintJson(snap);
-                    return 0;
+                    return snap.Success ? 0 : 1;
                 }
 
                 case "click":
@@ -150,7 +150,8 @@ internal static class Program
                         keys: Opt(opts, "keys") ?? "",
                         window: Opt(opts, "window"),
                         mode: Opt(opts, "mode"),
-                        allowSystemShortcut: opts.ContainsKey("allow-system-shortcut"));
+                        allowSystemShortcut: opts.ContainsKey("allow-system-shortcut"),
+                        snapshotId: Opt(opts, "snapshot-id"));
                     PrintJson(res);
                     return res.Success ? 0 : 1;
                 }
@@ -192,7 +193,8 @@ internal static class Program
                     var res = await session.WaitAsync(
                         waitForText: Opt(opts, "text"),
                         timeoutMs: IntOpt(opts, "timeout") ?? 6000,
-                        window: Opt(opts, "window"));
+                        window: Opt(opts, "window"),
+                        snapshotId: Opt(opts, "snapshot-id"));
                     PrintJson(res);
                     return res.Success ? 0 : 1;
                 }
@@ -227,23 +229,25 @@ internal static class Program
                 case "launch":
                 {
                     string target = Opt(opts, "target") ?? (args.Length > 1 && !args[1].StartsWith("--") ? args[1] : "");
-                    var (ok, pid, msg) = session.Windows.LaunchApp(target, Opt(opts, "args"), opts.ContainsKey("background"));
-                    PrintJson(new { success = ok, pid, message = msg });
-                    return ok ? 0 : 1;
+                    var res = session.WindowControl(
+                        operation: "launch",
+                        target: target,
+                        arguments: Opt(opts, "args"),
+                        background: opts.ContainsKey("background"));
+                    PrintJson(res);
+                    return res.Success ? 0 : 1;
                 }
 
                 case "window":
                 {
+                    session.LoadCliCache();
                     string op = args.Length > 1 && !args[1].StartsWith("--") ? args[1] : (Opt(opts, "op") ?? "focus");
-                    var win = session.Windows.ResolveWindow(Opt(opts, "window"));
-                    if (win == null)
-                    {
-                        PrintJson(new { success = false, error = "window_not_found" });
-                        return 1;
-                    }
-                    bool ok = session.Windows.SetWindowState(win.Hwnd, op);
-                    PrintJson(new { success = ok, operation = op, window = win });
-                    return ok ? 0 : 1;
+                    var res = session.WindowControl(
+                        operation: op,
+                        window: Opt(opts, "window"),
+                        snapshotId: Opt(opts, "snapshot-id"));
+                    PrintJson(res);
+                    return res.Success ? 0 : 1;
                 }
 
                 case "hud":

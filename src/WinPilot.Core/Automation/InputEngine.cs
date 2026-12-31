@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
-using WinPilot.Core.Ipc;
 using WinPilot.Core.Localization;
 using WinPilot.Core.Models;
 using WinPilot.Core.Native;
@@ -12,31 +11,31 @@ namespace WinPilot.Core.Automation;
 /// <summary>
 /// Dual-cursor independent Windows input engine:
 /// - Tier 1 (Background Independent): UIA Patterns + Child-HWND PostMessage without moving user's physical cursor or stealing focus.
-/// - Tier 2 (Atomic Micro-Takeover): Saves physical cursor, executes hardware SendInput, and restores physical cursor immediately.
-/// Always drives the HUD Virtual AI Cursor so AI pointer stays visually independent from the user's pointer.
+/// - Tier 2 (Atomic Micro-Takeover): Verifies focus, checks SendInput counts (cleaning up modifiers on partial injection),
+///   preserves non-text clipboard contents, and restores physical cursor immediately.
 /// </summary>
-public sealed class InputEngine
+public sealed class InputEngine : IInputBackend
 {
-    private readonly WindowManager _windows;
-    private readonly HudClient _hud;
+    private readonly IWindowBackend _windows;
+    private readonly IHudBackend _hud;
 
     private static readonly HashSet<string> BlockedSystemShortcuts = new(StringComparer.OrdinalIgnoreCase)
     {
         "alt+f4", "win+l", "ctrl+alt+del", "ctrl+alt+delete", "win+r"
     };
 
-    // Apps whose Chromium/DirectX/custom compositors typically ignore background PostMessage clicks/typing
     private static readonly HashSet<string> NeedsForegroundForRawClicks = new(StringComparer.OrdinalIgnoreCase)
     {
         "chrome", "msedge", "firefox", "brave", "opera", "code", "electron", "wechat", "weixin", "qq",
         "discord", "slack", "feishu", "lark", "dingtalk", "lceda-pro", "cursor", "obsidian", "notion"
     };
 
-    /// <summary>
-    /// Detects Chromium/Electron/CEF/WebView2, Qt, UWP/WinUI, Firefox, and GPU/Game windows whose
-    /// raw mouse/keyboard handlers frequently swallow synthetic background PostMessage calls.
-    /// (UIA semantic patterns still execute in pure background Tier 1A first.)
-    /// </summary>
+    public InputEngine(IWindowBackend windows, IHudBackend hud)
+    {
+        _windows = windows;
+        _hud = hud;
+    }
+
     public static bool IsUnreliableForBackgroundPost(string? processName, string? windowClassName)
     {
         if (!string.IsNullOrWhiteSpace(processName) && NeedsForegroundForRawClicks.Contains(processName))
@@ -56,12 +55,6 @@ public sealed class InputEngine
             || windowClassName.Equals("UnityWndClass", StringComparison.OrdinalIgnoreCase)
             || windowClassName.Equals("UnrealWindow", StringComparison.OrdinalIgnoreCase)
             || windowClassName.Equals("SDL_app", StringComparison.OrdinalIgnoreCase);
-    }
-
-    public InputEngine(WindowManager windows, HudClient hud)
-    {
-        _windows = windows;
-        _hud = hud;
     }
 
     public ActionResult Click(
@@ -86,7 +79,6 @@ public sealed class InputEngine
             ? ui.FormatClickCoords(screenX, screenY)
             : ui.FormatClickLabel(Truncate(label, 24));
 
-        // Single non-blocking async HUD packet (updates status + virtual cursor + click ripple together!)
         _hud.NotifyClickVisual(desc, strictBg ? "background" : mode, screenX, screenY, btn, highlightRect, mon.Bounds, mon.DpiScale);
 
         // Tier 1A: Pure background UIA semantic pattern (left click only, zero physical cursor movement)
@@ -100,6 +92,7 @@ public sealed class InputEngine
                     Action = "click",
                     Delivery = $"background_uia:{patternUsed}",
                     Message = $"Activated element via UIA {patternUsed} without moving your mouse.",
+                    TargetHwndHex = FormatHwndOrNull(targetHwnd),
                     TargetScreenX = screenX,
                     TargetScreenY = screenY,
                     HighlightRectScreen = highlightRect,
@@ -108,10 +101,7 @@ public sealed class InputEngine
             }
         }
 
-        // Tier 1B: Direct background Child-HWND PostMessage (zero physical cursor movement, zero focus steal!)
-        // Electron/Chromium (Chrome_WidgetWin_*), Qt5/Qt6, UWP, and WebView2 frequently swallow raw PostMessage clicks,
-        // so in 'auto' mode let them go straight to Tier 2 atomic micro-takeover (~40ms, restores cursor immediately)
-        // instead of returning a silent false-positive that wastes AI retry turns!
+        // Tier 1B: Direct background Child-HWND PostMessage
         string procName = targetHwnd != IntPtr.Zero ? (_windows.BuildWindowInfo(targetHwnd)?.ProcessName ?? "") : "";
         string winClass = targetHwnd != IntPtr.Zero ? Win32.GetWindowClass(targetHwnd) : "";
         bool appSupportsPostClick = targetHwnd != IntPtr.Zero && !IsUnreliableForBackgroundPost(procName, winClass);
@@ -125,7 +115,8 @@ public sealed class InputEngine
                     Success = true,
                     Action = "click",
                     Delivery = "background_postmessage",
-                    Message = "Sent click directly to background window handle without moving your mouse.",
+                    Message = "Queued click message to background window handle without moving your mouse.",
+                    TargetHwndHex = FormatHwndOrNull(targetHwnd),
                     TargetScreenX = screenX,
                     TargetScreenY = screenY,
                     HighlightRectScreen = highlightRect,
@@ -143,22 +134,41 @@ public sealed class InputEngine
                 Delivery = "blocked",
                 ErrorCode = "background_only_locked",
                 Message = "Target control does not support pure background activation and background-only lock is active.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
                 TargetScreenX = screenX,
                 TargetScreenY = screenY,
                 ElapsedMs = sw.ElapsedMilliseconds
             };
         }
 
-        // Tier 2: Atomic Micro-Takeover (save user cursor -> brief hardware SendInput -> instant restore user cursor)
-        bool restored = ExecuteAtomicMousePulse(targetHwnd, screenX, screenY, btn, forceFg);
+        // Tier 2: Atomic Micro-Takeover with strict focus + SendInput return verification
+        var pulse = ExecuteAtomicMousePulse(targetHwnd, screenX, screenY, btn, forceFg);
+        if (!pulse.ok)
+        {
+            return new ActionResult
+            {
+                Success = false,
+                Action = "click",
+                Delivery = "error",
+                ErrorCode = pulse.errorCode,
+                SuspectedCause = pulse.suspectedCause,
+                Message = pulse.message ?? "Atomic mouse click failed.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                TargetScreenX = screenX,
+                TargetScreenY = screenY,
+                ElapsedMs = sw.ElapsedMilliseconds
+            };
+        }
+
         return new ActionResult
         {
             Success = true,
             Action = "click",
-            Delivery = restored ? "foreground_micro_takeover" : "foreground_direct",
-            Message = restored
+            Delivery = pulse.restored ? "foreground_micro_takeover" : "foreground_direct",
+            Message = pulse.restored
                 ? "Executed atomic click and immediately restored your physical cursor."
                 : "Executed foreground hardware click.",
+            TargetHwndHex = FormatHwndOrNull(targetHwnd),
             TargetScreenX = screenX,
             TargetScreenY = screenY,
             HighlightRectScreen = highlightRect,
@@ -208,14 +218,14 @@ public sealed class InputEngine
                     Action = "type",
                     Delivery = "background_uia:ValuePattern",
                     Message = "Set field text directly via UIA ValuePattern without touching focus or IME.",
+                    TargetHwndHex = FormatHwndOrNull(targetHwnd),
                     HighlightRectScreen = targetRect,
                     ElapsedMs = sw.ElapsedMilliseconds
                 };
             }
         }
 
-        // Tier 1B: Background WM_CHAR directly to child HWND (works great for Notepad, Win32, WinForms;
-        // skipped in 'auto' mode for Chrome_WidgetWin_*/Qt/UWP where WM_CHAR is silently dropped)
+        // Tier 1B: Background WM_CHAR directly to child HWND
         string procName = targetHwnd != IntPtr.Zero ? (_windows.BuildWindowInfo(targetHwnd)?.ProcessName ?? "") : "";
         string winClass = targetHwnd != IntPtr.Zero ? Win32.GetWindowClass(targetHwnd) : "";
         if (!forceFg && targetHwnd != IntPtr.Zero && !clearFirst && (strictBg || !IsUnreliableForBackgroundPost(procName, winClass)))
@@ -231,7 +241,8 @@ public sealed class InputEngine
                     Success = true,
                     Action = "type",
                     Delivery = "background_postmessage",
-                    Message = "Typed Unicode text directly to background control via WM_CHAR.",
+                    Message = "Queued Unicode text directly to background control via WM_CHAR.",
+                    TargetHwndHex = FormatHwndOrNull(targetHwnd),
                     HighlightRectScreen = targetRect,
                     ElapsedMs = sw.ElapsedMilliseconds
                 };
@@ -247,62 +258,98 @@ public sealed class InputEngine
                 Delivery = "blocked",
                 ErrorCode = "background_only_locked",
                 Message = "Control does not support background text insertion while background-only lock is active.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
                 ElapsedMs = sw.ElapsedMilliseconds
             };
         }
 
-        // Tier 2: Foreground Unicode-safe typing (bypasses Chinese/English IME state cleanly!)
+        // Tier 2: Foreground Unicode-safe typing with strict focus & SendInput verification
         Win32.GetCursorPos(out var savedCursor);
-        if (targetHwnd != IntPtr.Zero)
+        if (!EnsureForegroundFocus(targetHwnd, out string? focusCause))
         {
-            _windows.FocusWindow(targetHwnd);
-            Thread.Sleep(25);
+            return new ActionResult
+            {
+                Success = false,
+                Action = "type",
+                Delivery = "error",
+                ErrorCode = "focus_failed",
+                SuspectedCause = focusCause,
+                Message = "Failed to focus target window before typing; aborted to prevent injecting text into another window.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                ElapsedMs = sw.ElapsedMilliseconds
+            };
         }
 
-        if (targetRect.HasValue && !targetRect.Value.IsEmpty)
+        try
         {
-            SendHardwareMouseClick(targetRect.Value.CenterX, targetRect.Value.CenterY, "left");
-            Thread.Sleep(30);
-        }
+            if (targetRect.HasValue && !targetRect.Value.IsEmpty)
+            {
+                var clickRes = SendHardwareMouseClickChecked(targetHwnd, targetRect.Value.CenterX, targetRect.Value.CenterY, "left");
+                if (!clickRes.ok)
+                {
+                    return FailInput("type", targetHwnd, clickRes.errorCode!, clickRes.suspectedCause, clickRes.message!, sw.ElapsedMilliseconds);
+                }
+                Thread.Sleep(30);
+            }
 
-        if (clearFirst)
-        {
-            SendHardwareHotkey("ctrl+a");
-            Thread.Sleep(20);
-            SendHardwareHotkey("backspace");
-            Thread.Sleep(20);
-        }
+            if (clearFirst)
+            {
+                var selAll = SendHardwareHotkeyChecked(targetHwnd, "ctrl+a");
+                if (!selAll.ok) return FailInput("type", targetHwnd, selAll.errorCode!, selAll.suspectedCause, selAll.message!, sw.ElapsedMilliseconds);
+                Thread.Sleep(20);
+                var bs = SendHardwareHotkeyChecked(targetHwnd, "backspace");
+                if (!bs.ok) return FailInput("type", targetHwnd, bs.errorCode!, bs.suspectedCause, bs.message!, sw.ElapsedMilliseconds);
+                Thread.Sleep(20);
+            }
 
-        // Use clipboard-preserving paste for multi-line or long text; KEYEVENTF_UNICODE for short strings
-        if (text.Length > 32 || text.Contains('\n') || text.Contains('\r'))
-        {
-            PasteTextPreservingClipboard(text);
-        }
-        else
-        {
-            SendUnicodeString(text);
-        }
+            // Prefer clipboard-free chunked KEYEVENTF_UNICODE (up to 512 chars, or whenever clipboard holds non-text like images/files!)
+            bool preferClipboard = text.Length > 512 && !ClipboardHasNonTextData();
+            InputSendOutcome typeOutcome;
+            if (preferClipboard)
+            {
+                typeOutcome = PasteTextPreservingClipboard(targetHwnd, text);
+                if (!typeOutcome.ok && typeOutcome.errorCode == "clipboard_write_failed")
+                {
+                    // Fallback safely to chunked Unicode typing without sending Ctrl+V
+                    typeOutcome = SendUnicodeStringChunked(targetHwnd, text);
+                }
+            }
+            else
+            {
+                typeOutcome = SendUnicodeStringChunked(targetHwnd, text);
+            }
 
-        if (pressEnter)
-        {
-            Thread.Sleep(25);
-            SendHardwareHotkey("enter");
-        }
+            if (!typeOutcome.ok)
+            {
+                return FailInput("type", targetHwnd, typeOutcome.errorCode!, typeOutcome.suspectedCause, typeOutcome.message!, sw.ElapsedMilliseconds);
+            }
 
-        if (!forceFg)
-        {
-            Win32.SetCursorPos(savedCursor.X, savedCursor.Y);
-        }
+            if (pressEnter)
+            {
+                Thread.Sleep(25);
+                var enterRes = SendHardwareHotkeyChecked(targetHwnd, "enter");
+                if (!enterRes.ok)
+                    return FailInput("type", targetHwnd, enterRes.errorCode!, enterRes.suspectedCause, enterRes.message!, sw.ElapsedMilliseconds);
+            }
 
-        return new ActionResult
+            return new ActionResult
+            {
+                Success = true,
+                Action = "type",
+                Delivery = forceFg ? "foreground_direct" : "foreground_micro_takeover",
+                Message = "Injected Unicode text cleanly (IME-safe) and verified delivery.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                HighlightRectScreen = targetRect,
+                ElapsedMs = sw.ElapsedMilliseconds
+            };
+        }
+        finally
         {
-            Success = true,
-            Action = "type",
-            Delivery = forceFg ? "foreground_direct" : "foreground_micro_takeover",
-            Message = "Injected Unicode text cleanly (IME-safe) and restored cursor.",
-            HighlightRectScreen = targetRect,
-            ElapsedMs = sw.ElapsedMilliseconds
-        };
+            if (!forceFg)
+            {
+                Win32.SetCursorPos(savedCursor.X, savedCursor.Y);
+            }
+        }
     }
 
     public ActionResult Hotkey(
@@ -324,6 +371,7 @@ public sealed class InputEngine
                 Delivery = "blocked",
                 ErrorCode = "system_shortcut_blocked",
                 Message = $"Blocked sensitive system shortcut '{keys}'. Pass allow_system_shortcut=true only when explicitly requested by user.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
                 ElapsedMs = sw.ElapsedMilliseconds
             };
         }
@@ -332,21 +380,24 @@ public sealed class InputEngine
         var mon = targetHwnd != IntPtr.Zero ? DpiHelper.GetMonitorForWindow(targetHwnd) : DpiHelper.GetMonitorForPoint(0, 0);
         _hud.NotifyAction(WinPilotStrings.Current.FormatHotkey(keys), strictBg ? "background" : mode, mon.Bounds, mon.DpiScale);
 
-        // Single non-modifier key in background mode -> PostMessage WM_KEYDOWN/WM_KEYUP
         if (strictBg)
         {
             if (targetHwnd != IntPtr.Zero && !normalized.Contains('+') && TryParseVirtualKey(normalized, out ushort vk))
             {
-                Win32.PostMessage(targetHwnd, Win32.WM_KEYDOWN, new IntPtr(vk), IntPtr.Zero);
-                Win32.PostMessage(targetHwnd, Win32.WM_KEYUP, new IntPtr(vk), IntPtr.Zero);
-                return new ActionResult
+                bool okDown = Win32.PostMessage(targetHwnd, Win32.WM_KEYDOWN, new IntPtr(vk), IntPtr.Zero);
+                bool okUp = Win32.PostMessage(targetHwnd, Win32.WM_KEYUP, new IntPtr(vk), IntPtr.Zero);
+                if (okDown && okUp)
                 {
-                    Success = true,
-                    Action = "hotkey",
-                    Delivery = "background_postmessage",
-                    Message = $"Posted key '{keys}' to background window.",
-                    ElapsedMs = sw.ElapsedMilliseconds
-                };
+                    return new ActionResult
+                    {
+                        Success = true,
+                        Action = "hotkey",
+                        Delivery = "background_postmessage",
+                        Message = $"Posted key '{keys}' to background window.",
+                        TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                        ElapsedMs = sw.ElapsedMilliseconds
+                    };
+                }
             }
 
             return new ActionResult
@@ -355,25 +406,40 @@ public sealed class InputEngine
                 Action = "hotkey",
                 Delivery = "blocked",
                 ErrorCode = "background_only_locked",
-                Message = $"Modifier chord '{keys}' requires foreground focus, but background-only lock is active.",
+                Message = $"Shortcut '{keys}' requires foreground focus, but background-only lock is active.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
                 ElapsedMs = sw.ElapsedMilliseconds
             };
         }
 
-        if (targetHwnd != IntPtr.Zero)
+        if (!EnsureForegroundFocus(targetHwnd, out string? focusCause))
         {
-            _windows.FocusWindow(targetHwnd);
-            Thread.Sleep(25);
+            return new ActionResult
+            {
+                Success = false,
+                Action = "hotkey",
+                Delivery = "error",
+                ErrorCode = "focus_failed",
+                SuspectedCause = focusCause,
+                Message = $"Failed to focus target window before sending '{keys}'; aborted to prevent sending shortcut to wrong window.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                ElapsedMs = sw.ElapsedMilliseconds
+            };
         }
 
-        bool ok = SendHardwareHotkey(normalized);
+        var outcome = SendHardwareHotkeyChecked(targetHwnd, normalized);
+        if (!outcome.ok)
+        {
+            return FailInput("hotkey", targetHwnd, outcome.errorCode!, outcome.suspectedCause, outcome.message!, sw.ElapsedMilliseconds);
+        }
+
         return new ActionResult
         {
-            Success = ok,
+            Success = true,
             Action = "hotkey",
             Delivery = "foreground_direct",
-            ErrorCode = ok ? null : "invalid_key",
-            Message = ok ? $"Pressed '{keys}'." : $"Unrecognized key combination '{keys}'.",
+            Message = $"Pressed '{keys}'.",
+            TargetHwndHex = FormatHwndOrNull(targetHwnd),
             ElapsedMs = sw.ElapsedMilliseconds
         };
     }
@@ -405,13 +471,14 @@ public sealed class InputEngine
                 Action = "scroll",
                 Delivery = "background_uia:ScrollPattern",
                 Message = $"Scrolled {dir} via UIA ScrollPattern without moving your mouse.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
                 TargetScreenX = screenX,
                 TargetScreenY = screenY,
                 ElapsedMs = sw.ElapsedMilliseconds
             };
         }
 
-        // Tier 1B: Direct background WM_MOUSEWHEEL / WM_MOUSEHWHEEL to child HWND!
+        // Tier 1B: Direct background WM_MOUSEWHEEL / WM_MOUSEHWHEEL to child HWND
         if (targetHwnd != IntPtr.Zero)
         {
             IntPtr child = Win32.FindDeepestChildAtScreenPoint(targetHwnd, screenX, screenY);
@@ -428,6 +495,7 @@ public sealed class InputEngine
                     Action = "scroll",
                     Delivery = "background_postmessage",
                     Message = $"Posted {dir} wheel scroll directly to background window without moving your mouse.",
+                    TargetHwndHex = FormatHwndOrNull(targetHwnd),
                     TargetScreenX = screenX,
                     TargetScreenY = screenY,
                     ElapsedMs = sw.ElapsedMilliseconds
@@ -444,35 +512,47 @@ public sealed class InputEngine
                 Delivery = "blocked",
                 ErrorCode = "background_only_locked",
                 Message = "Could not scroll in strict background mode.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
                 ElapsedMs = sw.ElapsedMilliseconds
             };
         }
 
         // Tier 2: Atomic save-and-restore hardware scroll
         Win32.GetCursorPos(out var saved);
-        var (dx, dy) = DpiHelper.ToSendInputVirtualCoords(screenX, screenY);
-        bool isHoriz = dir is "left" or "right";
-        int wheelDelta = (dir is "up" or "right" ? 120 : -120) * steps;
-
-        var inputs = new[]
+        try
         {
-            MakeMouseInput(dx, dy, Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK),
-            MakeMouseInput(0, 0, isHoriz ? Win32.MOUSEEVENTF_HWHEEL : Win32.MOUSEEVENTF_WHEEL, unchecked((uint)wheelDelta))
-        };
-        Win32.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Win32.INPUT>());
-        Thread.Sleep(15);
-        Win32.SetCursorPos(saved.X, saved.Y);
+            var (dx, dy) = DpiHelper.ToSendInputVirtualCoords(screenX, screenY);
+            bool isHoriz = dir is "left" or "right";
+            int wheelDelta = (dir is "up" or "right" ? 120 : -120) * steps;
 
-        return new ActionResult
+            var inputs = new[]
+            {
+                MakeMouseInput(dx, dy, Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK),
+                MakeMouseInput(0, 0, isHoriz ? Win32.MOUSEEVENTF_HWHEEL : Win32.MOUSEEVENTF_WHEEL, unchecked((uint)wheelDelta))
+            };
+            var outcome = SendInputsChecked(inputs, targetHwnd, null);
+            if (!outcome.ok)
+            {
+                return FailInput("scroll", targetHwnd, outcome.errorCode!, outcome.suspectedCause, outcome.message!, sw.ElapsedMilliseconds);
+            }
+            Thread.Sleep(15);
+
+            return new ActionResult
+            {
+                Success = true,
+                Action = "scroll",
+                Delivery = "foreground_micro_takeover",
+                Message = $"Scrolled {dir} and restored physical cursor.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                TargetScreenX = screenX,
+                TargetScreenY = screenY,
+                ElapsedMs = sw.ElapsedMilliseconds
+            };
+        }
+        finally
         {
-            Success = true,
-            Action = "scroll",
-            Delivery = "foreground_micro_takeover",
-            Message = $"Scrolled {dir} and restored physical cursor.",
-            TargetScreenX = screenX,
-            TargetScreenY = screenY,
-            ElapsedMs = sw.ElapsedMilliseconds
-        };
+            Win32.SetCursorPos(saved.X, saved.Y);
+        }
     }
 
     public ActionResult Drag(
@@ -494,6 +574,7 @@ public sealed class InputEngine
                 Delivery = "blocked",
                 ErrorCode = "background_only_locked",
                 Message = "Drag operations require hardware pointer input, which is disabled while background-only lock is active.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
                 ElapsedMs = sw.ElapsedMilliseconds
             };
         }
@@ -502,45 +583,156 @@ public sealed class InputEngine
         _hud.NotifyCursorVisual(WinPilotStrings.Current.FormatDrag(fromX, fromY, toX, toY), mode, fromX, fromY, null, mon.Bounds, mon.DpiScale);
 
         Win32.GetCursorPos(out var saved);
-        if (targetHwnd != IntPtr.Zero)
+        if (!EnsureForegroundFocus(targetHwnd, out string? focusCause))
         {
-            _windows.FocusWindow(targetHwnd);
-            Thread.Sleep(30);
+            return new ActionResult
+            {
+                Success = false,
+                Action = "drag",
+                Delivery = "error",
+                ErrorCode = "focus_failed",
+                SuspectedCause = focusCause,
+                Message = "Failed to focus target window before drag.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                ElapsedMs = sw.ElapsedMilliseconds
+            };
         }
 
-        var (fx, fy) = DpiHelper.ToSendInputVirtualCoords(fromX, fromY);
-        SendSingleMouse(fx, fy, Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK);
-        Thread.Sleep(15);
-        SendSingleMouse(fx, fy, Win32.MOUSEEVENTF_LEFTDOWN | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK);
-
-        const int steps = 12;
-        for (int i = 1; i <= steps; i++)
+        bool leftDownSent = false;
+        try
         {
-            double t = (double)i / steps;
-            int ix = (int)Math.Round(fromX + (toX - fromX) * t);
-            int iy = (int)Math.Round(fromY + (toY - fromY) * t);
-            var (mx, my) = DpiHelper.ToSendInputVirtualCoords(ix, iy);
-            SendSingleMouse(mx, my, Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK);
-            if (i % 3 == 0) _hud.AnimateVirtualCursor(ix, iy);
-            Thread.Sleep(12);
+            var (fx, fy) = DpiHelper.ToSendInputVirtualCoords(fromX, fromY);
+            var moveStart = SendInputsChecked([MakeMouseInput(fx, fy, Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK)], targetHwnd, null);
+            if (!moveStart.ok) return FailInput("drag", targetHwnd, moveStart.errorCode!, moveStart.suspectedCause, moveStart.message!, sw.ElapsedMilliseconds);
+            Thread.Sleep(15);
+
+            var down = SendInputsChecked([MakeMouseInput(fx, fy, Win32.MOUSEEVENTF_LEFTDOWN | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK)], targetHwnd, null);
+            if (!down.ok) return FailInput("drag", targetHwnd, down.errorCode!, down.suspectedCause, down.message!, sw.ElapsedMilliseconds);
+            leftDownSent = true;
+
+            const int steps = 12;
+            for (int i = 1; i <= steps; i++)
+            {
+                double t = (double)i / steps;
+                int ix = (int)Math.Round(fromX + (toX - fromX) * t);
+                int iy = (int)Math.Round(fromY + (toY - fromY) * t);
+                var (mx, my) = DpiHelper.ToSendInputVirtualCoords(ix, iy);
+                SendInputsChecked([MakeMouseInput(mx, my, Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK)], targetHwnd, null);
+                if (i % 3 == 0) _hud.AnimateVirtualCursor(ix, iy);
+                Thread.Sleep(12);
+            }
+
+            var (tx, ty) = DpiHelper.ToSendInputVirtualCoords(toX, toY);
+            var up = SendInputsChecked([MakeMouseInput(tx, ty, Win32.MOUSEEVENTF_LEFTUP | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK)], targetHwnd, null);
+            leftDownSent = false;
+            if (!up.ok) return FailInput("drag", targetHwnd, up.errorCode!, up.suspectedCause, up.message!, sw.ElapsedMilliseconds);
+
+            _hud.AnimateVirtualCursor(toX, toY);
+            Thread.Sleep(15);
+
+            return new ActionResult
+            {
+                Success = true,
+                Action = "drag",
+                Delivery = "foreground_micro_takeover",
+                Message = $"Dragged from ({fromX},{fromY}) to ({toX},{toY}) and restored physical cursor.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                TargetScreenX = toX,
+                TargetScreenY = toY,
+                ElapsedMs = sw.ElapsedMilliseconds
+            };
+        }
+        finally
+        {
+            if (leftDownSent)
+            {
+                // Release mouse button if drag aborted midway
+                var (tx, ty) = DpiHelper.ToSendInputVirtualCoords(toX, toY);
+                var rel = new[] { MakeMouseInput(tx, ty, Win32.MOUSEEVENTF_LEFTUP | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK) };
+                Win32.SendInput(1, rel, Marshal.SizeOf<Win32.INPUT>());
+            }
+            Win32.SetCursorPos(saved.X, saved.Y);
+        }
+    }
+
+    // --- Checked SendInput Evaluation (Testable Static Core) ---
+
+    public readonly record struct InputSendOutcome(bool ok, string? errorCode = null, string? suspectedCause = null, string? message = null);
+
+    public static InputSendOutcome EvaluateSendInputResult(uint sent, int expected, bool targetHigherIntegrity)
+    {
+        if (sent == (uint)expected)
+            return new InputSendOutcome(true);
+
+        string? cause = targetHigherIntegrity ? "uipi" : null;
+        if (sent == 0)
+        {
+            return new InputSendOutcome(
+                false,
+                "input_injection_failed",
+                cause,
+                targetHigherIntegrity
+                    ? "SendInput accepted 0 events (suspected UIPI: target window may run at a higher integrity/admin level)."
+                    : "SendInput accepted 0 events.");
         }
 
-        var (tx, ty) = DpiHelper.ToSendInputVirtualCoords(toX, toY);
-        SendSingleMouse(tx, ty, Win32.MOUSEEVENTF_LEFTUP | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK);
-        _hud.AnimateVirtualCursor(toX, toY);
-        Thread.Sleep(15);
-        Win32.SetCursorPos(saved.X, saved.Y);
+        return new InputSendOutcome(
+            false,
+            "input_partial",
+            cause,
+            $"SendInput partially delivered {sent}/{expected} events; modifier cleanup executed.");
+    }
 
-        return new ActionResult
+    private static InputSendOutcome SendInputsChecked(Win32.INPUT[] inputs, IntPtr targetHwnd, ushort[]? modifiersToReleaseOnPartial)
+    {
+        if (inputs.Length == 0) return new InputSendOutcome(true);
+        uint sent = Win32.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Win32.INPUT>());
+        if (sent == (uint)inputs.Length)
+            return new InputSendOutcome(true);
+
+        // If partial input occurred during a modifier chord, immediately emit KEYUP for all modifiers so keys never stick!
+        if (sent > 0 && modifiersToReleaseOnPartial is { Length: > 0 })
         {
-            Success = true,
-            Action = "drag",
-            Delivery = "foreground_micro_takeover",
-            Message = $"Dragged from ({fromX},{fromY}) to ({toX},{toY}) and restored physical cursor.",
-            TargetScreenX = toX,
-            TargetScreenY = toY,
-            ElapsedMs = sw.ElapsedMilliseconds
-        };
+            var cleanup = modifiersToReleaseOnPartial.Select(vk => MakeKeyInput(vk, keyUp: true)).ToArray();
+            Win32.SendInput((uint)cleanup.Length, cleanup, Marshal.SizeOf<Win32.INPUT>());
+        }
+
+        bool higherIntegrity = Win32.IsTargetHigherIntegrity(targetHwnd);
+        return EvaluateSendInputResult(sent, inputs.Length, higherIntegrity);
+    }
+
+    private bool EnsureForegroundFocus(IntPtr targetHwnd, out string? suspectedCause)
+    {
+        suspectedCause = null;
+        if (targetHwnd == IntPtr.Zero) return true;
+
+        bool focused = _windows.FocusWindow(targetHwnd);
+        if (!focused)
+        {
+            Thread.Sleep(25);
+            IntPtr fg = Win32.GetForegroundWindow();
+            if (fg == targetHwnd)
+            {
+                focused = true;
+            }
+            else if (fg != IntPtr.Zero)
+            {
+                // Allow owned child/popup dialogs belonging to the exact same process
+                Win32.GetWindowThreadProcessId(targetHwnd, out uint targetPid);
+                Win32.GetWindowThreadProcessId(fg, out uint fgPid);
+                if (targetPid != 0 && fgPid == targetPid)
+                    focused = true;
+            }
+        }
+        else
+        {
+            Thread.Sleep(20);
+        }
+
+        if (!focused && Win32.IsTargetHigherIntegrity(targetHwnd))
+            suspectedCause = "uipi";
+
+        return focused;
     }
 
     // --- Tier 1 Helpers ---
@@ -578,10 +770,7 @@ public sealed class InputEngine
                 return true;
             }
         }
-        catch
-        {
-            // Fall through to lower tier
-        }
+        catch { }
         return false;
     }
 
@@ -597,10 +786,7 @@ public sealed class InputEngine
                 return true;
             }
         }
-        catch
-        {
-            // Fall through
-        }
+        catch { }
         return false;
     }
 
@@ -629,10 +815,7 @@ public sealed class InputEngine
                 return true;
             }
         }
-        catch
-        {
-            // Fall through
-        }
+        catch { }
         return false;
     }
 
@@ -648,27 +831,27 @@ public sealed class InputEngine
         switch (button)
         {
             case "right":
-                Win32.PostMessage(child, Win32.WM_RBUTTONDOWN, new IntPtr(Win32.MK_RBUTTON), lParam);
+                bool rd = Win32.PostMessage(child, Win32.WM_RBUTTONDOWN, new IntPtr(Win32.MK_RBUTTON), lParam);
                 Thread.Sleep(15);
-                Win32.PostMessage(child, Win32.WM_RBUTTONUP, IntPtr.Zero, lParam);
-                return true;
+                bool ru = Win32.PostMessage(child, Win32.WM_RBUTTONUP, IntPtr.Zero, lParam);
+                return rd && ru;
             case "middle":
-                Win32.PostMessage(child, Win32.WM_MBUTTONDOWN, new IntPtr(Win32.MK_MBUTTON), lParam);
+                bool md = Win32.PostMessage(child, Win32.WM_MBUTTONDOWN, new IntPtr(Win32.MK_MBUTTON), lParam);
                 Thread.Sleep(15);
-                Win32.PostMessage(child, Win32.WM_MBUTTONUP, IntPtr.Zero, lParam);
-                return true;
+                bool mu = Win32.PostMessage(child, Win32.WM_MBUTTONUP, IntPtr.Zero, lParam);
+                return md && mu;
             case "double":
-                Win32.PostMessage(child, Win32.WM_LBUTTONDOWN, new IntPtr(Win32.MK_LBUTTON), lParam);
-                Win32.PostMessage(child, Win32.WM_LBUTTONUP, IntPtr.Zero, lParam);
+                bool d1 = Win32.PostMessage(child, Win32.WM_LBUTTONDOWN, new IntPtr(Win32.MK_LBUTTON), lParam);
+                bool u1 = Win32.PostMessage(child, Win32.WM_LBUTTONUP, IntPtr.Zero, lParam);
                 Thread.Sleep(20);
-                Win32.PostMessage(child, Win32.WM_LBUTTONDBLCLK, new IntPtr(Win32.MK_LBUTTON), lParam);
-                Win32.PostMessage(child, Win32.WM_LBUTTONUP, IntPtr.Zero, lParam);
-                return true;
+                bool d2 = Win32.PostMessage(child, Win32.WM_LBUTTONDBLCLK, new IntPtr(Win32.MK_LBUTTON), lParam);
+                bool u2 = Win32.PostMessage(child, Win32.WM_LBUTTONUP, IntPtr.Zero, lParam);
+                return d1 && u1 && d2 && u2;
             default:
-                Win32.PostMessage(child, Win32.WM_LBUTTONDOWN, new IntPtr(Win32.MK_LBUTTON), lParam);
+                bool ld = Win32.PostMessage(child, Win32.WM_LBUTTONDOWN, new IntPtr(Win32.MK_LBUTTON), lParam);
                 Thread.Sleep(15);
-                Win32.PostMessage(child, Win32.WM_LBUTTONUP, IntPtr.Zero, lParam);
-                return true;
+                bool lu = Win32.PostMessage(child, Win32.WM_LBUTTONUP, IntPtr.Zero, lParam);
+                return ld && lu;
         }
     }
 
@@ -680,45 +863,53 @@ public sealed class InputEngine
             if (c == '\r') continue;
             if (c == '\n')
             {
-                Win32.PostMessage(childHwnd, Win32.WM_KEYDOWN, new IntPtr(0x0D), IntPtr.Zero);
-                Win32.PostMessage(childHwnd, Win32.WM_KEYUP, new IntPtr(0x0D), IntPtr.Zero);
+                if (!Win32.PostMessage(childHwnd, Win32.WM_KEYDOWN, new IntPtr(0x0D), IntPtr.Zero)) return false;
+                if (!Win32.PostMessage(childHwnd, Win32.WM_KEYUP, new IntPtr(0x0D), IntPtr.Zero)) return false;
             }
             else
             {
-                Win32.PostMessage(childHwnd, Win32.WM_CHAR, new IntPtr(c), IntPtr.Zero);
+                if (!Win32.PostMessage(childHwnd, Win32.WM_CHAR, new IntPtr(c), IntPtr.Zero)) return false;
             }
         }
         if (pressEnter)
         {
-            Win32.PostMessage(childHwnd, Win32.WM_KEYDOWN, new IntPtr(0x0D), IntPtr.Zero);
-            Win32.PostMessage(childHwnd, Win32.WM_KEYUP, new IntPtr(0x0D), IntPtr.Zero);
+            if (!Win32.PostMessage(childHwnd, Win32.WM_KEYDOWN, new IntPtr(0x0D), IntPtr.Zero)) return false;
+            if (!Win32.PostMessage(childHwnd, Win32.WM_KEYUP, new IntPtr(0x0D), IntPtr.Zero)) return false;
         }
         return true;
     }
 
     // --- Tier 2 Atomic Micro-Takeover Helpers ---
 
-    private bool ExecuteAtomicMousePulse(IntPtr targetHwnd, int screenX, int screenY, string button, bool keepForeground)
+    private (bool ok, bool restored, string? errorCode, string? suspectedCause, string? message) ExecuteAtomicMousePulse(
+        IntPtr targetHwnd, int screenX, int screenY, string button, bool keepForeground)
     {
         Win32.GetCursorPos(out var savedCursor);
-        if (targetHwnd != IntPtr.Zero)
+        if (!EnsureForegroundFocus(targetHwnd, out string? focusCause))
         {
-            _windows.FocusWindow(targetHwnd);
-            Thread.Sleep(25);
+            return (false, false, "focus_failed", focusCause, "Failed to focus target window before click; aborted to avoid clicking wrong window.");
         }
 
-        SendHardwareMouseClick(screenX, screenY, button);
-        Thread.Sleep(15);
-
-        if (!keepForeground)
+        try
         {
-            Win32.SetCursorPos(savedCursor.X, savedCursor.Y);
-            return true;
+            var res = SendHardwareMouseClickChecked(targetHwnd, screenX, screenY, button);
+            if (!res.ok)
+            {
+                return (false, false, res.errorCode, res.suspectedCause, res.message);
+            }
+            Thread.Sleep(15);
+            return (true, !keepForeground, null, null, null);
         }
-        return false;
+        finally
+        {
+            if (!keepForeground)
+            {
+                Win32.SetCursorPos(savedCursor.X, savedCursor.Y);
+            }
+        }
     }
 
-    private static void SendHardwareMouseClick(int screenX, int screenY, string button)
+    private static InputSendOutcome SendHardwareMouseClickChecked(IntPtr targetHwnd, int screenX, int screenY, string button)
     {
         var (dx, dy) = DpiHelper.ToSendInputVirtualCoords(screenX, screenY);
         const uint moveAbs = Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK;
@@ -741,7 +932,8 @@ public sealed class InputEngine
         }
 
         int clicks = button == "double" ? 2 : 1;
-        SendSingleMouse(dx, dy, moveAbs);
+        var moveRes = SendInputsChecked([MakeMouseInput(dx, dy, moveAbs)], targetHwnd, null);
+        if (!moveRes.ok) return moveRes;
         Thread.Sleep(8);
 
         for (int i = 0; i < clicks; i++)
@@ -751,15 +943,20 @@ public sealed class InputEngine
                 MakeMouseInput(dx, dy, downFlag | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK),
                 MakeMouseInput(dx, dy, upFlag | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK)
             };
-            Win32.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Win32.INPUT>());
+            var clickRes = SendInputsChecked(inputs, targetHwnd, null);
+            if (!clickRes.ok)
+            {
+                // Release button if partial (down delivered, up missed)
+                if (clickRes.errorCode == "input_partial")
+                {
+                    var rel = new[] { MakeMouseInput(dx, dy, upFlag | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK) };
+                    Win32.SendInput(1, rel, Marshal.SizeOf<Win32.INPUT>());
+                }
+                return clickRes;
+            }
             if (i + 1 < clicks) Thread.Sleep(40);
         }
-    }
-
-    private static void SendSingleMouse(int dx, int dy, uint flags, uint mouseData = 0)
-    {
-        var inputs = new[] { MakeMouseInput(dx, dy, flags, mouseData) };
-        Win32.SendInput(1, inputs, Marshal.SizeOf<Win32.INPUT>());
+        return new InputSendOutcome(true);
     }
 
     private static Win32.INPUT MakeMouseInput(int dx, int dy, uint flags, uint mouseData = 0) => new()
@@ -777,45 +974,79 @@ public sealed class InputEngine
         }
     };
 
-    private static void SendUnicodeString(string text)
+    private static InputSendOutcome SendUnicodeStringChunked(IntPtr targetHwnd, string text)
     {
-        var list = new List<Win32.INPUT>(text.Length * 2);
-        foreach (char c in text)
+        const int chunkChars = 128;
+        var batch = new List<Win32.INPUT>(chunkChars * 2);
+
+        for (int idx = 0; idx < text.Length; idx++)
         {
+            char c = text[idx];
             if (c == '\r') continue;
             if (c == '\n')
             {
-                list.Add(MakeKeyInput(0x0D, false));
-                list.Add(MakeKeyInput(0x0D, true));
-                continue;
+                // Use Shift+Enter? No, raw Enter key for plain multiline fields; keep standard VK_RETURN
+                batch.Add(MakeKeyInput(0x0D, false));
+                batch.Add(MakeKeyInput(0x0D, true));
             }
-            list.Add(new Win32.INPUT
+            else
             {
-                type = Win32.INPUT_KEYBOARD,
-                u = new Win32.InputUnion
+                batch.Add(new Win32.INPUT
                 {
-                    ki = new Win32.KEYBDINPUT { wVk = 0, wScan = c, dwFlags = Win32.KEYEVENTF_UNICODE }
-                }
-            });
-            list.Add(new Win32.INPUT
+                    type = Win32.INPUT_KEYBOARD,
+                    u = new Win32.InputUnion
+                    {
+                        ki = new Win32.KEYBDINPUT { wVk = 0, wScan = c, dwFlags = Win32.KEYEVENTF_UNICODE }
+                    }
+                });
+                batch.Add(new Win32.INPUT
+                {
+                    type = Win32.INPUT_KEYBOARD,
+                    u = new Win32.InputUnion
+                    {
+                        ki = new Win32.KEYBDINPUT { wVk = 0, wScan = c, dwFlags = Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP }
+                    }
+                });
+            }
+
+            if (batch.Count >= chunkChars * 2)
             {
-                type = Win32.INPUT_KEYBOARD,
-                u = new Win32.InputUnion
-                {
-                    ki = new Win32.KEYBDINPUT { wVk = 0, wScan = c, dwFlags = Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP }
-                }
-            });
+                var res = SendInputsChecked(batch.ToArray(), targetHwnd, null);
+                if (!res.ok) return res;
+                batch.Clear();
+                Thread.Sleep(8);
+            }
         }
-        if (list.Count > 0)
+
+        if (batch.Count > 0)
         {
-            Win32.SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf<Win32.INPUT>());
+            return SendInputsChecked(batch.ToArray(), targetHwnd, null);
         }
+        return new InputSendOutcome(true);
     }
 
-    private static void PasteTextPreservingClipboard(string text)
+    private static bool ClipboardHasNonTextData()
+    {
+        try
+        {
+            return StaRunner.Run(() =>
+            {
+                try
+                {
+                    return Clipboard.ContainsImage() || Clipboard.ContainsFileDropList() || Clipboard.ContainsAudio();
+                }
+                catch { return false; }
+            });
+        }
+        catch { return false; }
+    }
+
+    private static InputSendOutcome PasteTextPreservingClipboard(IntPtr targetHwnd, string text)
     {
         string? previous = null;
         bool hadText = false;
+        bool writeOk = false;
+
         StaRunner.Run(() =>
         {
             try
@@ -826,12 +1057,22 @@ public sealed class InputEngine
                     hadText = true;
                 }
                 Clipboard.SetText(text);
+                writeOk = true;
             }
-            catch { }
+            catch
+            {
+                writeOk = false;
+            }
         });
 
+        // CRITICAL: Never send Ctrl+V if writing to clipboard failed (prevents pasting stale/wrong user clipboard!)
+        if (!writeOk)
+        {
+            return new InputSendOutcome(false, "clipboard_write_failed", null, "Failed to write text to clipboard; cancelled Ctrl+V.");
+        }
+
         Thread.Sleep(20);
-        SendHardwareHotkey("ctrl+v");
+        var pasteOutcome = SendHardwareHotkeyChecked(targetHwnd, "ctrl+v");
         Thread.Sleep(60);
 
         if (hadText && previous != null)
@@ -841,17 +1082,21 @@ public sealed class InputEngine
                 try { Clipboard.SetText(previous); } catch { }
             });
         }
+
+        return pasteOutcome;
     }
 
-    private static bool SendHardwareHotkey(string normalized)
+    private static InputSendOutcome SendHardwareHotkeyChecked(IntPtr targetHwnd, string normalized)
     {
         string[] parts = normalized.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (parts.Length == 0) return false;
+        if (parts.Length == 0)
+            return new InputSendOutcome(false, "invalid_key", null, $"Empty key combination '{normalized}'.");
 
         var vks = new List<ushort>();
         foreach (string p in parts)
         {
-            if (!TryParseVirtualKey(p, out ushort vk)) return false;
+            if (!TryParseVirtualKey(p, out ushort vk))
+                return new InputSendOutcome(false, "invalid_key", null, $"Unrecognized key token '{p}' in '{normalized}'.");
             vks.Add(vk);
         }
 
@@ -859,8 +1104,8 @@ public sealed class InputEngine
         foreach (ushort vk in vks) inputs.Add(MakeKeyInput(vk, false));
         for (int i = vks.Count - 1; i >= 0; i--) inputs.Add(MakeKeyInput(vks[i], true));
 
-        Win32.SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<Win32.INPUT>());
-        return true;
+        ushort[] modifiers = vks.Where(vk => vk is 0x10 or 0x11 or 0x12 or 0x5B).ToArray();
+        return SendInputsChecked(inputs.ToArray(), targetHwnd, modifiers);
     }
 
     private static Win32.INPUT MakeKeyInput(ushort vk, bool keyUp)
@@ -946,5 +1191,18 @@ public sealed class InputEngine
         return vk != 0;
     }
 
+    private static ActionResult FailInput(string action, IntPtr hwnd, string code, string? cause, string msg, long ms) => new()
+    {
+        Success = false,
+        Action = action,
+        Delivery = "error",
+        ErrorCode = code,
+        SuspectedCause = cause,
+        TargetHwndHex = FormatHwndOrNull(hwnd),
+        Message = msg,
+        ElapsedMs = ms
+    };
+
+    private static string? FormatHwndOrNull(IntPtr hWnd) => hWnd == IntPtr.Zero ? null : WindowManager.FormatHwnd(hWnd);
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";
 }

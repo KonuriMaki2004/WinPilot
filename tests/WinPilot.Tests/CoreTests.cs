@@ -331,6 +331,8 @@ internal static class Program
             Assert(UiaInspector.ShouldExpandContainer("Pane", "", true, null, cap, 2, 24, true), "Shallow Chromium wrapper depth<=3 must still expand");
         });
 
+        await OfflineRoutingTests.RunAllAsync(Run, RunAsync, Assert);
+
         Console.WriteLine($"\nWinPilot.Tests Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
     }

@@ -449,6 +449,86 @@ public static class Win32
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr hObject);
 
+    // --- Process Integrity Level (read-only helper to flag suspected UIPI blocking) ---
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const uint TOKEN_QUERY = 0x0008;
+    public const int TokenIntegrityLevel = 25;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool GetTokenInformation(
+        IntPtr TokenHandle,
+        int TokenInformationClass,
+        IntPtr TokenInformation,
+        uint TokenInformationLength,
+        out uint ReturnLength);
+
+    [DllImport("advapi32.dll")]
+    public static extern IntPtr GetSidSubAuthorityCount(IntPtr pSid);
+
+    [DllImport("advapi32.dll")]
+    public static extern IntPtr GetSidSubAuthority(IntPtr pSid, uint nSubAuthority);
+
+    public static bool IsTargetHigherIntegrity(IntPtr targetHwnd)
+    {
+        if (targetHwnd == IntPtr.Zero) return false;
+        try
+        {
+            GetWindowThreadProcessId(targetHwnd, out uint targetPid);
+            if (targetPid == 0 || targetPid == (uint)Environment.ProcessId) return false;
+
+            uint? selfRid = TryGetProcessIntegrityRid((uint)Environment.ProcessId);
+            uint? targetRid = TryGetProcessIntegrityRid(targetPid);
+            if (selfRid.HasValue && targetRid.HasValue)
+                return targetRid.Value > selfRid.Value;
+
+            // If OpenProcessToken failed with ACCESS_DENIED on a live process, target is likely elevated/protected
+            if (selfRid.HasValue && !targetRid.HasValue && Marshal.GetLastWin32Error() == 5)
+                return true;
+        }
+        catch { }
+        return false;
+    }
+
+    public static uint? TryGetProcessIntegrityRid(uint pid)
+    {
+        IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (hProc == IntPtr.Zero) return null;
+        IntPtr hToken = IntPtr.Zero;
+        IntPtr buf = IntPtr.Zero;
+        try
+        {
+            if (!OpenProcessToken(hProc, TOKEN_QUERY, out hToken)) return null;
+            GetTokenInformation(hToken, TokenIntegrityLevel, IntPtr.Zero, 0, out uint needed);
+            if (needed == 0) return null;
+            buf = Marshal.AllocHGlobal((int)needed);
+            if (!GetTokenInformation(hToken, TokenIntegrityLevel, buf, needed, out _)) return null;
+            IntPtr pSid = Marshal.ReadIntPtr(buf);
+            if (pSid == IntPtr.Zero) return null;
+            IntPtr pCount = GetSidSubAuthorityCount(pSid);
+            if (pCount == IntPtr.Zero) return null;
+            byte count = Marshal.ReadByte(pCount);
+            if (count == 0) return null;
+            IntPtr pRid = GetSidSubAuthority(pSid, (uint)(count - 1));
+            return pRid == IntPtr.Zero ? null : (uint)Marshal.ReadInt32(pRid);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+            if (hToken != IntPtr.Zero) CloseHandle(hToken);
+            CloseHandle(hProc);
+        }
+    }
+
     public static bool StartDetachedProcess(string exePath, string arguments, string? workingDir = null)
     {
         var si = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>() };

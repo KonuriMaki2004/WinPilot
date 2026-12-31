@@ -109,7 +109,7 @@ public sealed class McpServer
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "winpilot",
-                ["version"] = "0.2.2"
+                ["version"] = "0.2.3"
             }
         };
     }
@@ -171,7 +171,13 @@ public sealed class McpServer
                         ["button"] = Prop("string", "'left' (default), 'right', 'middle', or 'double'."),
                         ["window"] = Prop("string", "Optional target window selector."),
                         ["snapshotId"] = Prop("string", "Optional snapshotId (keeps last 6 snapshots for multi-window workflows)."),
-                        ["mode"] = Prop("string", "'auto' (default), 'background', or 'foreground'.")
+                        ["mode"] = Prop("string", "'auto' (default), 'background', or 'foreground'."),
+                        ["verify"] = Prop("string", "Verification level: 'l0' (default delivery check), 'auto'/'l1' (single-element UIA readback), or 'none'."),
+                        ["expect"] = new JsonObject
+                        {
+                            ["type"] = "object",
+                            ["description"] = "Optional L2 post-action assertion: { kind: 'toggle_state'|'value_equals'|'value_contains'|'text_appears'|'window_title_contains'|'focus_gained', equals, text, timeoutMs }."
+                        }
                     }
                 }),
 
@@ -192,7 +198,13 @@ public sealed class McpServer
                         ["pressEnter"] = Prop("boolean", "Press Enter after typing (default false)."),
                         ["window"] = Prop("string", "Optional target window selector."),
                         ["snapshotId"] = Prop("string", "Optional snapshotId."),
-                        ["mode"] = Prop("string", "'auto' (default), 'background', or 'foreground'.")
+                        ["mode"] = Prop("string", "'auto' (default), 'background', or 'foreground'."),
+                        ["verify"] = Prop("string", "Verification level: 'l0' (default), 'auto'/'l1' (UIA ValuePattern readback), or 'none'."),
+                        ["expect"] = new JsonObject
+                        {
+                            ["type"] = "object",
+                            ["description"] = "Optional L2 post-action assertion."
+                        }
                     }
                 }),
 
@@ -206,6 +218,7 @@ public sealed class McpServer
                     {
                         ["keys"] = Prop("string", "Key or chord."),
                         ["window"] = Prop("string", "Optional target window selector."),
+                        ["snapshotId"] = Prop("string", "Optional snapshotId to bind the exact target window."),
                         ["mode"] = Prop("string", "'auto' (default), 'background', or 'foreground'."),
                         ["allowSystemShortcut"] = Prop("boolean", "Allow sensitive system chords (default false).")
                     }
@@ -279,12 +292,13 @@ public sealed class McpServer
                     {
                         ["waitForText"] = Prop("string", "Optional UI text substring."),
                         ["timeoutMs"] = Prop("integer", "Timeout in ms (default 6000)."),
-                        ["window"] = Prop("string", "Optional target window selector.")
+                        ["window"] = Prop("string", "Optional target window selector."),
+                        ["snapshotId"] = Prop("string", "Optional snapshotId to bind target window.")
                     }
                 }),
 
             ToolDef("winpilot_window_control",
-                "Launch an app (detached from MCP job) or manage a window (focus, restore, maximize, minimize, close, move_resize).",
+                "Launch an app (detached from MCP job) or manage a window (focus, restore, maximize, minimize, close, move_resize). Enforces user pause/stop/background-only safety locks.",
                 new JsonObject
                 {
                     ["type"] = "object",
@@ -293,6 +307,7 @@ public sealed class McpServer
                     {
                         ["operation"] = Prop("string", "'launch', 'focus', 'restore', 'maximize', 'minimize', 'close', or 'move_resize'."),
                         ["window"] = Prop("string", "Target window selector."),
+                        ["snapshotId"] = Prop("string", "Optional snapshotId to bind target window."),
                         ["target"] = Prop("string", "Executable/URL to launch."),
                         ["arguments"] = Prop("string", "Optional launch arguments."),
                         ["background"] = Prop("boolean", "Start minimized (default false)."),
@@ -396,7 +411,9 @@ public sealed class McpServer
             button: Str(args, "button") ?? "left",
             window: Str(args, "window"),
             mode: Str(args, "mode"),
-            snapshotId: Str(args, "snapshotId"));
+            snapshotId: Str(args, "snapshotId"),
+            verify: Str(args, "verify"),
+            expect: ParseExpect(args));
         return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: !res.Success);
     }
 
@@ -412,7 +429,9 @@ public sealed class McpServer
             pressEnter: Bool(args, "pressEnter", false),
             window: Str(args, "window"),
             mode: Str(args, "mode"),
-            snapshotId: Str(args, "snapshotId"));
+            snapshotId: Str(args, "snapshotId"),
+            verify: Str(args, "verify"),
+            expect: ParseExpect(args));
         return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: !res.Success);
     }
 
@@ -422,7 +441,8 @@ public sealed class McpServer
             keys: Str(args, "keys") ?? "",
             window: Str(args, "window"),
             mode: Str(args, "mode"),
-            allowSystemShortcut: Bool(args, "allowSystemShortcut", false));
+            allowSystemShortcut: Bool(args, "allowSystemShortcut", false),
+            snapshotId: Str(args, "snapshotId"));
         return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: !res.Success);
     }
 
@@ -476,8 +496,11 @@ public sealed class McpServer
             result.Success,
             result.CompletedSteps,
             result.TotalSteps,
+            result.ErrorCode,
+            result.Message,
+            result.BoundWindowHwndHex,
             result.ElapsedMs,
-            steps = result.StepResults.Select(s => new { s.Action, s.Success, s.Delivery, s.ErrorCode, s.ElapsedMs, s.Message })
+            steps = result.StepResults.Select(s => new { s.Action, s.Success, s.Delivery, s.ErrorCode, s.SuspectedCause, s.TargetHwndHex, s.Verification, s.ElapsedMs, s.Message })
         };
         sb.AppendLine(JsonSerializer.Serialize(header, JsonOpts));
 
@@ -514,29 +537,25 @@ public sealed class McpServer
         var res = await _session.WaitAsync(
             waitForText: Str(args, "waitForText"),
             timeoutMs: Int(args, "timeoutMs", 6000),
-            window: Str(args, "window"));
+            window: Str(args, "window"),
+            snapshotId: Str(args, "snapshotId"));
         return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: !res.Success);
     }
 
     private JsonNode CallWindowControl(JsonObject args)
     {
-        string op = (Str(args, "operation") ?? "").ToLowerInvariant();
-        if (op == "launch")
-        {
-            string target = Str(args, "target") ?? "";
-            var (ok, pid, msg) = _session.Windows.LaunchApp(target, Str(args, "arguments"), Bool(args, "background", false));
-            return TextResult(JsonSerializer.Serialize(new { success = ok, pid, message = msg }, JsonOpts), isError: !ok);
-        }
-
-        var win = _session.Windows.ResolveWindow(Str(args, "window"));
-        if (win == null) return ErrorResult("Target window not found.");
-
-        bool success = op == "move_resize"
-            ? _session.Windows.MoveResizeWindow(win.Hwnd, Int(args, "x", win.Bounds.X), Int(args, "y", win.Bounds.Y),
-                Int(args, "width", win.Bounds.Width), Int(args, "height", win.Bounds.Height))
-            : _session.Windows.SetWindowState(win.Hwnd, op);
-
-        return TextResult(JsonSerializer.Serialize(new { success, operation = op, window = win }, JsonOpts), isError: !success);
+        var res = _session.WindowControl(
+            operation: Str(args, "operation") ?? "",
+            window: Str(args, "window"),
+            target: Str(args, "target"),
+            arguments: Str(args, "arguments"),
+            background: Bool(args, "background", false),
+            x: IntOpt(args, "x"),
+            y: IntOpt(args, "y"),
+            width: IntOpt(args, "width"),
+            height: IntOpt(args, "height"),
+            snapshotId: Str(args, "snapshotId"));
+        return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: !res.Success);
     }
 
     private async Task<JsonNode> CallHudAsync(JsonObject args)
@@ -597,11 +616,25 @@ public sealed class McpServer
             Language = language
         }, 500);
 
-        return TextResult(JsonSerializer.Serialize(resp ?? new HudStatusResponse { Ok = false }, JsonOpts));
+        return TextResult(
+            JsonSerializer.Serialize(resp ?? new HudStatusResponse { Ok = false, ErrorCode = "hud_unavailable" }, JsonOpts),
+            isError: resp == null || !resp.Ok || !string.IsNullOrEmpty(resp.ErrorCode));
     }
 
     private static JsonNode BuildSnapshotMcpResult(SnapshotResult snap)
     {
+        if (!snap.Success)
+        {
+            var errPayload = new
+            {
+                success = false,
+                errorCode = snap.ErrorCode ?? "snapshot_failed",
+                message = snap.ErrorMessage ?? "Snapshot failed.",
+                ms = snap.ElapsedMs
+            };
+            return TextResult(JsonSerializer.Serialize(errPayload, JsonOpts), isError: true);
+        }
+
         var content = new JsonArray
         {
             new JsonObject
@@ -626,6 +659,13 @@ public sealed class McpServer
             ["content"] = content,
             ["isError"] = false
         };
+    }
+
+    private static ExpectSpec? ParseExpect(JsonObject args)
+    {
+        if (args["expect"] is not JsonObject expObj) return null;
+        try { return JsonSerializer.Deserialize<ExpectSpec>(expObj.ToJsonString(), JsonOpts); }
+        catch { return null; }
     }
 
     private static string FormatSnapshotTextBlock(SnapshotResult snap)

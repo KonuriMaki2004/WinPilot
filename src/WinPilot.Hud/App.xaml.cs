@@ -27,15 +27,29 @@ public partial class App : Application
     private DispatcherTimer? _localeReloadDebounce;
     private readonly List<FileSystemWatcher> _configWatchers = new();
 
+    private readonly string _instanceId = Guid.NewGuid().ToString("N")[..12];
+    private long _stateEpoch = 1;
+
     private string _agentName = "Gemini";
     private string _actionText = string.Empty;
     private bool _hasCustomActionText;
     private string _modeLabel = "auto";
     private string _activeLangTag = "en";
     private bool _visible;
-    private bool _paused;
-    private bool _stopped;
-    private bool _bgOnlyLock;
+
+    // Separate authoritative user locks (only mutable via physical HUD buttons / Ctrl+Alt+Esc hotkey)
+    // from model-level pause/stop/bg-lock preferences so MCP agents can NEVER unlock user safety restrictions!
+    private bool _userPaused;
+    private bool _userStopped;
+    private bool _userBgOnlyLock;
+    private bool _modelPaused;
+    private bool _modelStopped;
+    private bool _modelBgOnlyLock;
+
+    private bool EffectivePaused => _userPaused || _modelPaused;
+    private bool EffectiveStopped => _userStopped || _modelStopped;
+    private bool EffectiveBgOnlyLock => _userBgOnlyLock || _modelBgOnlyLock;
+
     private bool _stayVisible;
     private DateTime _lastActivityUtc = DateTime.UtcNow;
 
@@ -75,36 +89,47 @@ public partial class App : Application
 
         _pillWindow.PauseToggled += () =>
         {
-            if (_stopped)
+            _stateEpoch++;
+            if (EffectiveStopped)
             {
-                _stopped = false;
-                _paused = false;
+                _userStopped = false;
+                _modelStopped = false;
+                _userPaused = false;
+                _modelPaused = false;
+            }
+            else if (EffectivePaused)
+            {
+                _userPaused = false;
+                _modelPaused = false;
             }
             else
             {
-                _paused = !_paused;
+                _userPaused = true;
             }
             RefreshUi();
         };
 
         _pillWindow.StopRequested += () =>
         {
-            _stopped = true;
-            _paused = true;
+            _stateEpoch++;
+            _userStopped = true;
+            _userPaused = true;
             _stayVisible = false;
             RefreshUi();
             var hideDelay = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
             hideDelay.Tick += (_, _) =>
             {
                 hideDelay.Stop();
-                if (_stopped) HideHud();
+                if (_userStopped) HideHud();
             };
             hideDelay.Start();
         };
 
         _pillWindow.BackgroundLockToggled += () =>
         {
-            _bgOnlyLock = !_bgOnlyLock;
+            _stateEpoch++;
+            _userBgOnlyLock = !_userBgOnlyLock;
+            if (!_userBgOnlyLock) _modelBgOnlyLock = false;
             RefreshUi();
         };
 
@@ -125,7 +150,7 @@ public partial class App : Application
         _idleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         _idleTimer.Tick += (_, _) =>
         {
-            if (!_stayVisible && _visible && !_paused && !_stopped && (DateTime.UtcNow - _lastActivityUtc).TotalSeconds > 45)
+            if (!_stayVisible && _visible && !EffectivePaused && !EffectiveStopped && (DateTime.UtcNow - _lastActivityUtc).TotalSeconds > 45)
             {
                 HideHud();
             }
@@ -283,10 +308,14 @@ public partial class App : Application
             AppLocaleResolver.OverrideLanguage = cmd.Language;
         }
 
+        string? errorCode = null;
+        string? message = null;
+
         switch (cmd.Type.ToLowerInvariant())
         {
             case "show":
-                _stopped = false;
+                // Model 'show' NEVER clears a user-triggered Emergency Stop or Pause!
+                if (!_userStopped) _modelStopped = false;
                 _lastActivityUtc = DateTime.UtcNow;
                 if (cmd.StayVisible.HasValue) _stayVisible = cmd.StayVisible.Value;
                 if (!string.IsNullOrWhiteSpace(cmd.ActionText))
@@ -299,7 +328,18 @@ public partial class App : Application
                     _hasCustomActionText = false;
                 }
                 if (!string.IsNullOrWhiteSpace(cmd.ModeLabel)) _modeLabel = cmd.ModeLabel;
-                if (cmd.BackgroundOnlyLock.HasValue) _bgOnlyLock = cmd.BackgroundOnlyLock.Value;
+                if (cmd.BackgroundOnlyLock.HasValue)
+                {
+                    if (!cmd.BackgroundOnlyLock.Value && _userBgOnlyLock)
+                    {
+                        errorCode = "user_lock_active";
+                        message = "Cannot disable user background-only lock via IPC; user must toggle it on the HUD.";
+                    }
+                    else
+                    {
+                        _modelBgOnlyLock = cmd.BackgroundOnlyLock.Value;
+                    }
+                }
                 ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
                 break;
 
@@ -316,9 +356,20 @@ public partial class App : Application
                     _hasCustomActionText = true;
                 }
                 if (!string.IsNullOrWhiteSpace(cmd.ModeLabel)) _modeLabel = cmd.ModeLabel;
-                if (cmd.BackgroundOnlyLock.HasValue) _bgOnlyLock = cmd.BackgroundOnlyLock.Value;
-                if (!_visible) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
-                else
+                if (cmd.BackgroundOnlyLock.HasValue)
+                {
+                    if (!cmd.BackgroundOnlyLock.Value && _userBgOnlyLock)
+                    {
+                        errorCode = "user_lock_active";
+                        message = "Cannot disable user background-only lock via IPC; user must toggle it on the HUD.";
+                    }
+                    else
+                    {
+                        _modelBgOnlyLock = cmd.BackgroundOnlyLock.Value;
+                    }
+                }
+                if (!_visible && !_userStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                else if (_visible)
                 {
                     if (cmd.MonitorBounds.HasValue)
                     {
@@ -336,19 +387,19 @@ public partial class App : Application
 
             case "cursor_move":
                 _lastActivityUtc = DateTime.UtcNow;
-                ApplyOptionalActionMeta(cmd);
-                if (!_visible) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
-                else if (!string.IsNullOrWhiteSpace(cmd.ActionText) || !string.IsNullOrWhiteSpace(cmd.ModeLabel)) RefreshUi();
-                if (cmd.X.HasValue && cmd.Y.HasValue)
+                ApplyOptionalActionMeta(cmd, ref errorCode, ref message);
+                if (!_visible && !_userStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                else if (_visible && (!string.IsNullOrWhiteSpace(cmd.ActionText) || !string.IsNullOrWhiteSpace(cmd.ModeLabel))) RefreshUi();
+                if (cmd.X.HasValue && cmd.Y.HasValue && _visible)
                     _borderWindow?.MoveVirtualCursor(cmd.X.Value, cmd.Y.Value, cmd.HighlightRect);
                 break;
 
             case "click_ripple":
                 _lastActivityUtc = DateTime.UtcNow;
-                ApplyOptionalActionMeta(cmd);
-                if (!_visible) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
-                else if (!string.IsNullOrWhiteSpace(cmd.ActionText) || !string.IsNullOrWhiteSpace(cmd.ModeLabel)) RefreshUi();
-                if (cmd.X.HasValue && cmd.Y.HasValue)
+                ApplyOptionalActionMeta(cmd, ref errorCode, ref message);
+                if (!_visible && !_userStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                else if (_visible && (!string.IsNullOrWhiteSpace(cmd.ActionText) || !string.IsNullOrWhiteSpace(cmd.ModeLabel))) RefreshUi();
+                if (cmd.X.HasValue && cmd.Y.HasValue && _visible)
                 {
                     _borderWindow?.PlayClickRipple(cmd.X.Value, cmd.Y.Value, cmd.Button ?? "left");
                     if (cmd.HighlightRect.HasValue) _borderWindow?.ShowHighlight(cmd.HighlightRect.Value);
@@ -357,31 +408,55 @@ public partial class App : Application
 
             case "highlight":
                 _lastActivityUtc = DateTime.UtcNow;
-                if (!_visible) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
-                if (cmd.HighlightRect.HasValue) _borderWindow?.ShowHighlight(cmd.HighlightRect.Value);
+                if (!_visible && !_userStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                if (cmd.HighlightRect.HasValue && _visible) _borderWindow?.ShowHighlight(cmd.HighlightRect.Value);
                 break;
 
             case "pause":
-                _paused = true;
+                _stateEpoch++;
+                _modelPaused = true;
                 RefreshUi();
                 break;
 
             case "resume":
-                _paused = false;
-                _stopped = false;
-                _lastActivityUtc = DateTime.UtcNow;
-                RefreshUi();
+                if (_userStopped || _userPaused)
+                {
+                    // NEVER allow an MCP agent to unlock a user-triggered Emergency Stop or Pause!
+                    errorCode = "user_lock_active";
+                    message = "User pause or emergency stop is active. Only the user can resume via the HUD.";
+                }
+                else
+                {
+                    _stateEpoch++;
+                    _modelPaused = false;
+                    _modelStopped = false;
+                    _lastActivityUtc = DateTime.UtcNow;
+                    RefreshUi();
+                }
                 break;
 
             case "stop":
-                _stopped = true;
-                _paused = true;
+                _stateEpoch++;
+                _modelStopped = true;
+                _modelPaused = true;
                 RefreshUi();
                 break;
 
             case "set_mode":
                 if (!string.IsNullOrWhiteSpace(cmd.ModeLabel)) _modeLabel = cmd.ModeLabel;
-                if (cmd.BackgroundOnlyLock.HasValue) _bgOnlyLock = cmd.BackgroundOnlyLock.Value;
+                if (cmd.BackgroundOnlyLock.HasValue)
+                {
+                    if (!cmd.BackgroundOnlyLock.Value && _userBgOnlyLock)
+                    {
+                        errorCode = "user_lock_active";
+                        message = "Cannot disable user background-only lock via IPC; user must toggle it on the HUD.";
+                    }
+                    else
+                    {
+                        _stateEpoch++;
+                        _modelBgOnlyLock = cmd.BackgroundOnlyLock.Value;
+                    }
+                }
                 RefreshUi();
                 break;
 
@@ -390,10 +465,10 @@ public partial class App : Application
                 break;
         }
 
-        return BuildStatus();
+        return BuildStatus(errorCode, message);
     }
 
-    private void ApplyOptionalActionMeta(HudCommand cmd)
+    private void ApplyOptionalActionMeta(HudCommand cmd, ref string? errorCode, ref string? message)
     {
         if (!string.IsNullOrWhiteSpace(cmd.ActionText))
         {
@@ -403,7 +478,17 @@ public partial class App : Application
         if (!string.IsNullOrWhiteSpace(cmd.ModeLabel))
             _modeLabel = cmd.ModeLabel;
         if (cmd.BackgroundOnlyLock.HasValue)
-            _bgOnlyLock = cmd.BackgroundOnlyLock.Value;
+        {
+            if (!cmd.BackgroundOnlyLock.Value && _userBgOnlyLock)
+            {
+                errorCode = "user_lock_active";
+                message = "Cannot disable user background-only lock via IPC.";
+            }
+            else
+            {
+                _modelBgOnlyLock = cmd.BackgroundOnlyLock.Value;
+            }
+        }
     }
 
     private void ShowHud(RectBox? bounds = null, double? dpiScale = null)
@@ -419,10 +504,10 @@ public partial class App : Application
         _borderWindow?.SetMonitor(mon.Bounds, mon.DpiScale);
 
         var ui = ResolveUiStrings();
-        _pillWindow?.UpdateView(_agentName, EffectiveActionText(ui), _modeLabel, _paused, _stopped, _bgOnlyLock, ui);
+        _pillWindow?.UpdateView(_agentName, EffectiveActionText(ui), _modeLabel, EffectivePaused, EffectiveStopped, EffectiveBgOnlyLock, ui);
         _pillWindow?.Show();
         _pillWindow?.PositionOnMonitor(mon.Bounds, mon.DpiScale);
-        _borderWindow?.SetPausedVisual(_paused || _stopped);
+        _borderWindow?.SetPausedVisual(EffectivePaused || EffectiveStopped);
     }
 
     private void HideHud()
@@ -435,8 +520,8 @@ public partial class App : Application
     private void RefreshUi()
     {
         var ui = ResolveUiStrings();
-        _pillWindow?.UpdateView(_agentName, EffectiveActionText(ui), _modeLabel, _paused, _stopped, _bgOnlyLock, ui);
-        _borderWindow?.SetPausedVisual(_paused || _stopped);
+        _pillWindow?.UpdateView(_agentName, EffectiveActionText(ui), _modeLabel, EffectivePaused, EffectiveStopped, EffectiveBgOnlyLock, ui);
+        _borderWindow?.SetPausedVisual(EffectivePaused || EffectiveStopped);
     }
 
     private UiStrings ResolveUiStrings()
@@ -449,7 +534,7 @@ public partial class App : Application
     private string EffectiveActionText(UiStrings ui)
         => _hasCustomActionText && !string.IsNullOrWhiteSpace(_actionText) ? _actionText : ui.SubtitleReadyMode;
 
-    private HudStatusResponse BuildStatus()
+    private HudStatusResponse BuildStatus(string? errorCode = null, string? message = null)
     {
         var loc = AppLocaleResolver.Resolve();
         _activeLangTag = loc.Tag;
@@ -457,10 +542,17 @@ public partial class App : Application
         return new HudStatusResponse
         {
             Ok = true,
+            InstanceId = _instanceId,
+            StateEpoch = _stateEpoch,
+            ErrorCode = errorCode,
+            Message = message,
             Visible = _visible,
-            Paused = _paused,
-            Stopped = _stopped,
-            BackgroundOnlyLock = _bgOnlyLock,
+            Paused = EffectivePaused,
+            Stopped = EffectiveStopped,
+            BackgroundOnlyLock = EffectiveBgOnlyLock,
+            UserPaused = _userPaused,
+            UserStopped = _userStopped,
+            UserBackgroundOnlyLock = _userBgOnlyLock,
             AgentName = _agentName,
             ActionText = EffectiveActionText(ui),
             ModeLabel = _modeLabel,

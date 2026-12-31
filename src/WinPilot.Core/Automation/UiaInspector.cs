@@ -12,7 +12,7 @@ public sealed class UiaWalkResult
     public int ComCalls { get; set; }
 }
 
-public sealed class UiaInspector
+public sealed class UiaInspector : IUiaBackend
 {
     // True leaf UIA control types that never host distinct interactive descendants (used in fallback BFS)
     private static readonly HashSet<string> LeafControlTypes = new(StringComparer.OrdinalIgnoreCase)

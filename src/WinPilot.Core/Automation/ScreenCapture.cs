@@ -16,7 +16,7 @@ public sealed class CaptureFrame
     public int RawHeight { get; init; }
 }
 
-public sealed class ScreenCapture : IDisposable
+public sealed class ScreenCapture : ICaptureBackend, IDisposable
 {
     private readonly WgcCapture _wgc = new();
 
