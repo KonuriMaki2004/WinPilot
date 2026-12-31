@@ -115,13 +115,16 @@ public sealed class InputOwnershipMonitor : IInputOwnershipSource, IDisposable
 
     public static IntPtr GenerateRandomInputTag()
     {
-        Span<byte> buf = stackalloc byte[8];
+        // CRITICAL Win32 quirk on Windows 10/11 x64: win32k truncates MOUSEINPUT.dwExtraInfo to the
+        // low 32 bits before delivering MSLLHOOKSTRUCT to WH_MOUSE_LL (even though ULONG_PTR is 64-bit!).
+        // Keep InputTag strictly within unsigned 31-bit non-zero space (upper 32 bits ALWAYS 0)
+        // so both keyboard and mouse SendInput events round-trip bit-for-bit identically!
+        Span<byte> buf = stackalloc byte[4];
         RandomNumberGenerator.Fill(buf);
-        // Set distinctive high-bit signature in 64-bit space while staying non-zero
-        long raw = BitConverter.ToInt64(buf);
-        long tagged = (raw & 0x00FF_FFFF_FFFF_FFFFL) | 0x5700_0000_0000_0000L; // 'W' prefix
-        if (tagged == 0) tagged = 0x5750_0000_0000_0001L;
-        return new IntPtr(IntPtr.Size == 8 ? tagged : (int)(tagged & 0x7FFF_FFFF));
+        uint rand24 = BitConverter.ToUInt32(buf) & 0x00FF_FFFFu;
+        if (rand24 == 0) rand24 = 1;
+        uint tag32 = 0x5700_0000u | rand24; // 'W' prefix + 24-bit random, fits cleanly in signed 32-bit & 64-bit IntPtr
+        return new IntPtr((int)tag32);
     }
 
     /// <summary>

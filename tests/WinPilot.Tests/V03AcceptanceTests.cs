@@ -316,6 +316,9 @@ internal static class V03AcceptanceTests
             assert(moves == 1 && clicks == 0, $"Expected 1 move and 0 clicks after user interruption, got moves={moves}, clicks={clicks}");
 
             // Also verify hook event classifier distinguishes WinPilotOwn vs ExternalUser vs ExternalInjected (e.g. Codex native CU)
+            var genTag = InputOwnershipMonitor.GenerateRandomInputTag();
+            assert(genTag != IntPtr.Zero && (genTag.ToInt64() >> 32) == 0,
+                $"InputTag must fit in low 32 bits to survive Windows x64 win32k mouse dwExtraInfo truncation, got 0x{genTag.ToInt64():X16}");
             var tag = new IntPtr(0x57509999);
             assert(InputOwnershipMonitor.ClassifyHookEvent(true, tag, tag) == InputEventOrigin.WinPilotOwn, "Matching tag -> WinPilotOwn");
             assert(InputOwnershipMonitor.ClassifyHookEvent(false, IntPtr.Zero, tag) == InputEventOrigin.ExternalUser, "Hardware input -> ExternalUser");
