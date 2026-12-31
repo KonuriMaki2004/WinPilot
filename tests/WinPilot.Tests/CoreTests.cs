@@ -148,7 +148,7 @@ internal static class Program
             Assert(UiaFilter.Classify(status) == ElementDisposition.Informative, "Named StatusBar should remain Informative");
         });
 
-        Run("WGC (Windows.Graphics.Capture) captures an existing visible window without stealing focus", () =>
+        Run("WGC CaptureSessionPool captures cold + warm pooled frames without stealing focus", () =>
         {
             using var cap = new ScreenCapture();
             if (isCi && !cap.IsWgcSupported)
@@ -165,15 +165,24 @@ internal static class Program
                 return;
             }
             Assert(win != null, "Expected at least one non-minimized window for read-only WGC test");
-            var frame = cap.CaptureWindow(win!.Hwnd, preferredMethod: "wgc", processName: win.ProcessName);
-            if (isCi && frame.Method != "wgc")
+
+            var swCold = Stopwatch.StartNew();
+            var fCold = cap.CaptureWindow(win!.Hwnd, new CaptureRequestOptions("wgc", win.ProcessName, "latest"));
+            swCold.Stop();
+            if (isCi && fCold.Method != "wgc")
             {
-                Console.WriteLine($"    [skip] Headless CI fell back to '{frame.Method}' (no GPU WGC compositor).");
+                Console.WriteLine($"    [skip] Headless CI fell back to '{fCold.Method}' (no GPU WGC compositor).");
                 return;
             }
-            Assert(frame.Method == "wgc", $"Expected capture method 'wgc', got '{frame.Method}'");
-            Assert(frame.RawWidth > 100 && frame.RawHeight > 100, $"Valid WGC frame size {frame.RawWidth}x{frame.RawHeight}");
-            Console.WriteLine($"    [info] WGC captured '{win.ProcessName}' ({frame.RawWidth}x{frame.RawHeight}) cleanly without focus change");
+            Assert(fCold.Method == "wgc", $"Expected capture method 'wgc', got '{fCold.Method}'");
+            Assert(fCold.RawWidth > 100 && fCold.RawHeight > 100, $"Valid WGC frame size {fCold.RawWidth}x{fCold.RawHeight}");
+
+            var swWarm = Stopwatch.StartNew();
+            var fWarm = cap.CaptureWindow(win.Hwnd, new CaptureRequestOptions("wgc", win.ProcessName, "latest"));
+            swWarm.Stop();
+            var metrics = cap.GetWgcMetrics();
+            Assert(fWarm.Method == "wgc", $"Expected pooled warm WGC hit, got '{fWarm.Method}'");
+            Console.WriteLine($"    [info] WGC pool '{win.ProcessName}' ({fWarm.RawWidth}x{fWarm.RawHeight}): cold={swCold.ElapsedMilliseconds}ms, warm={swWarm.ElapsedMilliseconds}ms, warmHits={metrics.WarmHits}, gpuCopy={metrics.LastGpuCopyMs:F1}ms");
         });
 
         Run("CropFrame produces exact 1:1 sub-region with accurate screen bounds", () =>
@@ -332,6 +341,7 @@ internal static class Program
         });
 
         await OfflineRoutingTests.RunAllAsync(Run, RunAsync, Assert);
+        await V03AcceptanceTests.RunAllAsync(Run, RunAsync, Assert);
 
         Console.WriteLine($"\nWinPilot.Tests Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;

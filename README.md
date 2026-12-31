@@ -51,9 +51,9 @@ Most desktop automation tools on Windows either refuse non-UIA controls, struggl
   - Fast `CacheRequest`-accelerated UIA tree walk (`e1`, `e2`...) with Qt5/Qt6 & Electron denoising + automatic offline `Windows.Media.Ocr` fallback (`o1`, `o2`...).
   - Token-lean native UTF-8 summaries (~70% smaller payloads on dense Unicode/CJK forms), Set-of-Mark annotations, edge coordinate rulers, and **1:1 cropped region zoom** (`cropX/Y/Width/Height`).
   - **6-slot `snapshotId` multi-window cache** with automatic window-drag coordinate compensation and resize drift guards.
-- **MCP Native Images + Batch Actions**:
-  - Returns screenshots directly as native MCP `image` content blocks (zero temp-file round-trip), plus optional ~70ms UIA-only snapshots (`includeScreenshot: false`).
-  - Executes multi-step `winpilot_batch` sequences (`click -> type -> hotkey -> wait -> snapshot`) in a single tool call.
+- **MCP Native Images + Multi-Agent Broker + Batch Focus Lease + Audit Log (v0.3.0)**:
+  - Returns screenshots directly as native MCP `image` content blocks (with a single-owner WGC **`CaptureSessionPool`** delivering ~3ms warm hits and guaranteed `freshness: "after_action"` post-action frames), plus ultra-fast UIA-only snapshots (`includeScreenshot: false`).
+  - Resident **`WinPilot.Broker.v2`** persistent-pipe coordinator with OS-verified client PIDs, monotonic `LeaseEpoch` desktop-exclusive leases (3s hard cap), instant orphan revocation on pipe EOF / process exit, dedicated low-level input ownership monitor (`WH_KEYBOARD_LL`/`WH_MOUSE_LL` + `dwExtraInfo` tag) that immediately yields to the user (`user_interrupted`), dual-theme virtual cursors (`gemini` & `dragon`), `focusPolicy` batch focus leases, staged `ValuePattern` readback recovery with `Shift+Enter` multiline safety, and strictly whitelist-redacted JSONL audit logging (`%LOCALAPPDATA%\WinPilot\audit.jsonl`).
 
 ## Quick Start
 

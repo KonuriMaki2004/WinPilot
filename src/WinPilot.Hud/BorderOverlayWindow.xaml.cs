@@ -6,6 +6,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using WinPilot.Core.Broker;
 using WinPilot.Core.Models;
 using WinPilot.Core.Native;
 
@@ -20,8 +21,11 @@ public partial class BorderOverlayWindow : Window
     private bool _hasCursorPos;
     private double _lastCursorDipX;
     private double _lastCursorDipY;
+    private string _cursorTheme = "gemini";
+    private bool _isPausedVisual;
 
-    private readonly LinearGradientBrush _flowingAuraBrush;
+    private readonly LinearGradientBrush _geminiAuraBrush;
+    private readonly LinearGradientBrush _dragonAuraBrush;
     private readonly LinearGradientBrush _pausedAuraBrush;
     private readonly RotateTransform _auraRotatePrimary = new(0, 0.5, 0.5);
     private readonly RotateTransform _auraRotatePaused = new(0, 0.5, 0.5);
@@ -40,15 +44,28 @@ public partial class BorderOverlayWindow : Window
         SourceInitialized += OnSourceInitialized;
         IsVisibleChanged += OnIsVisibleChanged;
 
-        // Refined, calm Gemini Blue -> Soft Violet -> Rose Pink seamless flowing gradient
-        _flowingAuraBrush = new LinearGradientBrush(new GradientStopCollection
+        // Theme 1 (gemini): Gemini Sky Blue -> Indigo -> Soft Violet -> Rose Pink
+        _geminiAuraBrush = new LinearGradientBrush(new GradientStopCollection
         {
-            new(Color.FromRgb(96, 165, 250), 0.00),  // Sky Blue
-            new(Color.FromRgb(99, 102, 241), 0.22),  // Indigo
-            new(Color.FromRgb(167, 139, 250), 0.44), // Soft Violet
-            new(Color.FromRgb(232, 121, 249), 0.64), // Pastel Orchid
-            new(Color.FromRgb(244, 114, 182), 0.82), // Rose Pink
-            new(Color.FromRgb(96, 165, 250), 1.00)   // Seamless loop
+            new(Color.FromRgb(96, 165, 250), 0.00),
+            new(Color.FromRgb(99, 102, 241), 0.22),
+            new(Color.FromRgb(167, 139, 250), 0.44),
+            new(Color.FromRgb(232, 121, 249), 0.64),
+            new(Color.FromRgb(244, 114, 182), 0.82),
+            new(Color.FromRgb(96, 165, 250), 1.00)
+        }, new Point(0, 0), new Point(1, 1))
+        {
+            RelativeTransform = _auraRotatePrimary
+        };
+
+        // Theme 2 (dragon): Moon-White (#F4F7FF) -> Ice-Blue (#8DDEFF) -> Soft Lavender (#C6B2FF) -> Stardust (#FFFFFF)
+        _dragonAuraBrush = new LinearGradientBrush(new GradientStopCollection
+        {
+            new(Color.FromRgb(244, 247, 255), 0.00), // #F4F7FF
+            new(Color.FromRgb(141, 222, 255), 0.30), // #8DDEFF
+            new(Color.FromRgb(198, 178, 255), 0.62), // #C6B2FF
+            new(Color.FromRgb(255, 255, 255), 0.84), // #FFFFFF
+            new(Color.FromRgb(244, 247, 255), 1.00)
         }, new Point(0, 0), new Point(1, 1))
         {
             RelativeTransform = _auraRotatePrimary
@@ -65,10 +82,9 @@ public partial class BorderOverlayWindow : Window
             RelativeTransform = _auraRotatePaused
         };
 
-        AtmosphereGlowRect.Fill = _flowingAuraBrush;
-        PrimaryFlowBorder.BorderBrush = _flowingAuraBrush;
-        TargetHighlight.BorderBrush = _flowingAuraBrush;
-        CursorBadgeBorder.BorderBrush = _flowingAuraBrush;
+        CursorBadgeBorder.BorderBrush = _geminiAuraBrush;
+        DragonBadgeBorder.BorderBrush = _dragonAuraBrush;
+        ApplyThemeVisuals();
 
         _highlightFadeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(950) };
         _highlightFadeTimer.Tick += (_, _) =>
@@ -80,6 +96,30 @@ public partial class BorderOverlayWindow : Window
         };
 
         StartCursorIdleShimmer();
+    }
+
+    private LinearGradientBrush ActiveThemeBrush => _cursorTheme == "dragon" ? _dragonAuraBrush : _geminiAuraBrush;
+
+    private void ApplyThemeVisuals()
+    {
+        bool isDragon = _cursorTheme == "dragon";
+        GeminiCursorGroup.Visibility = isDragon ? Visibility.Collapsed : Visibility.Visible;
+        DragonCursorGroup.Visibility = isDragon ? Visibility.Visible : Visibility.Collapsed;
+
+        var activeBrush = ActiveThemeBrush;
+        TargetHighlight.BorderBrush = activeBrush;
+        TargetHighlight.Background = new SolidColorBrush(isDragon
+            ? Color.FromArgb(34, 141, 222, 255)
+            : Color.FromArgb(34, 139, 92, 246));
+        TargetHighlightGlow.Color = isDragon
+            ? Color.FromRgb(141, 222, 255)
+            : Color.FromRgb(167, 139, 250);
+
+        if (!_isPausedVisual)
+        {
+            AtmosphereGlowRect.Fill = activeBrush;
+            PrimaryFlowBorder.BorderBrush = activeBrush;
+        }
     }
 
     private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -98,12 +138,8 @@ public partial class BorderOverlayWindow : Window
     private void OnCompositionRendering(object? sender, EventArgs e)
     {
         double sec = _animClock.Elapsed.TotalSeconds;
-
-        // Calm, liquid slow rotation: 12 seconds per full 360° revolution (30 deg/s)
         _auraRotatePrimary.Angle = (sec * 30.0) % 360.0;
         _auraRotatePaused.Angle = (sec * 24.0) % 360.0;
-
-        // Subtle gentle breathing (0.46 <-> 0.62) — serene, non-distracting
         AtmosphereGlowRect.Opacity = 0.54 + 0.08 * Math.Sin(sec * 1.4);
     }
 
@@ -128,12 +164,15 @@ public partial class BorderOverlayWindow : Window
         };
         CursorStarScale.BeginAnimation(ScaleTransform.ScaleXProperty, starPulse);
         CursorStarScale.BeginAnimation(ScaleTransform.ScaleYProperty, starPulse);
+        DragonStarScale.BeginAnimation(ScaleTransform.ScaleXProperty, starPulse);
+        DragonStarScale.BeginAnimation(ScaleTransform.ScaleYProperty, starPulse);
 
         var starSpin = new DoubleAnimation(0, 90, TimeSpan.FromSeconds(5.5))
         {
             RepeatBehavior = RepeatBehavior.Forever
         };
         CursorStarRot.BeginAnimation(RotateTransform.AngleProperty, starSpin);
+        DragonStarRot.BeginAnimation(RotateTransform.AngleProperty, starSpin);
 
         var spark1 = new DoubleAnimation(0.4, 0.95, TimeSpan.FromSeconds(1.2))
         {
@@ -147,6 +186,7 @@ public partial class BorderOverlayWindow : Window
         };
         SparkMagenta.BeginAnimation(OpacityProperty, spark1);
         SparkGold.BeginAnimation(OpacityProperty, spark2);
+        DragonSpark.BeginAnimation(OpacityProperty, spark1);
     }
 
     public void SetMonitor(RectBox bounds, double dpiScale)
@@ -173,13 +213,24 @@ public partial class BorderOverlayWindow : Window
         }
     }
 
-    public void SetAgentName(string name)
+    public void SetAgentIdentity(string name, string? explicitTheme = null)
     {
-        CursorAgentLabel.Text = string.IsNullOrWhiteSpace(name) ? "Gemini" : name;
+        string displayName = string.IsNullOrWhiteSpace(name) ? "Gemini" : name.Trim();
+        string resolvedTheme = CursorThemeResolver.Resolve(displayName, explicitTheme);
+        CursorAgentLabel.Text = displayName;
+        DragonAgentLabel.Text = displayName;
+        if (!string.Equals(_cursorTheme, resolvedTheme, StringComparison.OrdinalIgnoreCase))
+        {
+            _cursorTheme = resolvedTheme;
+            ApplyThemeVisuals();
+        }
     }
+
+    public void SetAgentName(string name) => SetAgentIdentity(name, null);
 
     public void SetPausedVisual(bool paused)
     {
+        _isPausedVisual = paused;
         if (paused)
         {
             AtmosphereGlowRect.Fill = _pausedAuraBrush;
@@ -187,8 +238,8 @@ public partial class BorderOverlayWindow : Window
         }
         else
         {
-            AtmosphereGlowRect.Fill = _flowingAuraBrush;
-            PrimaryFlowBorder.BorderBrush = _flowingAuraBrush;
+            AtmosphereGlowRect.Fill = ActiveThemeBrush;
+            PrimaryFlowBorder.BorderBrush = ActiveThemeBrush;
         }
     }
 
@@ -265,15 +316,16 @@ public partial class BorderOverlayWindow : Window
         double cx = (screenX - _monitorBounds.X) / dpi;
         double cy = (screenY - _monitorBounds.Y) / dpi;
 
+        bool isDragon = _cursorTheme == "dragon";
         Color primaryColor = button.ToLowerInvariant() switch
         {
-            "right" => Color.FromRgb(236, 72, 153),
+            "right" => isDragon ? Color.FromRgb(198, 178, 255) : Color.FromRgb(236, 72, 153),
             "middle" => Color.FromRgb(52, 211, 153),
-            _ => Color.FromRgb(96, 165, 250)
+            _ => isDragon ? Color.FromRgb(141, 222, 255) : Color.FromRgb(96, 165, 250)
         };
-        Color accentColor = button.ToLowerInvariant() == "right"
-            ? Color.FromRgb(168, 85, 247)
-            : Color.FromRgb(244, 114, 182);
+        Color accentColor = isDragon
+            ? Color.FromRgb(244, 247, 255)
+            : (button.ToLowerInvariant() == "right" ? Color.FromRgb(168, 85, 247) : Color.FromRgb(244, 114, 182));
 
         SpawnSingleRipple(cx, cy, primaryColor, 0);
         SpawnStarBurst(cx, cy, primaryColor, accentColor);
@@ -286,13 +338,19 @@ public partial class BorderOverlayWindow : Window
 
     private void SpawnStardustTrail(double x0, double y0, double x1, double y1)
     {
-        Color[] palette =
-        [
-            Color.FromRgb(96, 165, 250),
-            Color.FromRgb(167, 139, 250),
-            Color.FromRgb(244, 114, 182),
-            Color.FromRgb(251, 191, 36)
-        ];
+        Color[] palette = _cursorTheme == "dragon"
+            ? [
+                Color.FromRgb(255, 255, 255), // #FFFFFF
+                Color.FromRgb(244, 247, 255), // #F4F7FF
+                Color.FromRgb(141, 222, 255), // #8DDEFF
+                Color.FromRgb(198, 178, 255)  // #C6B2FF
+              ]
+            : [
+                Color.FromRgb(96, 165, 250),
+                Color.FromRgb(167, 139, 250),
+                Color.FromRgb(244, 114, 182),
+                Color.FromRgb(251, 191, 36)
+              ];
 
         const int count = 4;
         for (int i = 1; i <= count; i++)
@@ -334,12 +392,15 @@ public partial class BorderOverlayWindow : Window
 
     private void SpawnStarBurst(double cx, double cy, Color c1, Color c2)
     {
+        Color c3 = _cursorTheme == "dragon" ? Color.FromRgb(255, 255, 255) : Color.FromRgb(251, 191, 36);
+        Color c4 = _cursorTheme == "dragon" ? Color.FromRgb(198, 178, 255) : Color.FromRgb(167, 139, 250);
+
         (double dx, double dy, Color c)[] rays =
         [
             (-18, -15, c1),
-            (20, -12, Color.FromRgb(251, 191, 36)),
+            (20, -12, c3),
             (-15, 18, c2),
-            (18, 16, Color.FromRgb(167, 139, 250))
+            (18, 16, c4)
         ];
 
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };

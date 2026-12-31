@@ -5,6 +5,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
+using WinPilot.Core.Broker;
 using WinPilot.Core.Ipc;
 using WinPilot.Core.Localization;
 using WinPilot.Core.Models;
@@ -37,6 +38,8 @@ public sealed class PilotSession
     public Annotator Annotator { get; } = new();
     public IHudBackend Hud { get; }
     public IInputBackend Input { get; }
+    public IInputOwnershipSource? Ownership { get; }
+    public AuditLogger Audit { get; }
 
     private readonly Dictionary<string, SnapshotCacheEntry> _snapshotRing = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> _snapshotOrder = new();
@@ -55,24 +58,30 @@ public sealed class PilotSession
         Capture = new ScreenCapture();
         Uia = new UiaInspector();
         Hud = hud;
+        Audit = new AuditLogger();
         Input = new InputEngine(winMgr, hud);
     }
 
     /// <summary>
-    /// Injectable constructor for deterministic offline routing, failsafe, and verification tests.
+    /// Injectable constructor for deterministic offline routing, failsafe, focus-policy,
+    /// audit-redaction, and verification tests.
     /// </summary>
     public PilotSession(
         IWindowBackend windows,
         ICaptureBackend capture,
         IUiaBackend uia,
         IInputBackend input,
-        IHudBackend hud)
+        IHudBackend hud,
+        IInputOwnershipSource? ownership = null,
+        AuditLogger? auditLogger = null)
     {
         Windows = windows;
         Capture = capture;
         Uia = uia;
         Input = input;
         Hud = hud;
+        Ownership = ownership;
+        Audit = auditLogger ?? new AuditLogger { Enabled = false };
     }
 
     public string DefaultMode
@@ -167,11 +176,18 @@ public sealed class PilotSession
 
         CaptureFrame? frame = null;
         UiaWalkResult? uiaWalk = null;
+        var capReqOpts = new CaptureRequestOptions(
+            options.CaptureMethod,
+            targetWin?.ProcessName,
+            options.Freshness,
+            options.AfterQpcTicks,
+            options.AfterFrameSequence,
+            options.FreshnessTimeoutMs);
 
         if (needPixelsUpfront && options.IncludeUia && targetWin != null)
         {
             var win = targetWin;
-            var capTask = Task.Run(() => Capture.CaptureWindow(win.Hwnd, options.CaptureMethod, win.ProcessName));
+            var capTask = Task.Run(() => Capture.CaptureWindow(win.Hwnd, capReqOpts));
             var uiaTask = Task.Run(() => Uia.InspectWindow(win.Hwnd, win.Bounds, options.MaxElements, options.MaxDepth, options.Query));
             await Task.WhenAll(capTask, uiaTask);
             frame = capTask.Result;
@@ -182,7 +198,7 @@ public sealed class PilotSession
             if (needPixelsUpfront)
             {
                 frame = targetWin != null
-                    ? Capture.CaptureWindow(targetWin.Hwnd, options.CaptureMethod, targetWin.ProcessName)
+                    ? Capture.CaptureWindow(targetWin.Hwnd, capReqOpts)
                     : Capture.CaptureMonitor(options.MonitorIndex);
             }
             if (options.IncludeUia && targetWin != null)
@@ -302,6 +318,8 @@ public sealed class PilotSession
             OcrNote = ocrNote,
             Elements = combinedElements,
             ElementsSummary = BuildCompactSummary(combinedElements, imgW, imgH, scaleX, scaleY),
+            FrameSequence = frame?.FrameSequence ?? 0,
+            FrameCapturedQpcTicks = frame?.CapturedQpcTicks ?? 0,
             ElapsedMs = sw.ElapsedMilliseconds
         };
 
@@ -446,7 +464,7 @@ public sealed class PilotSession
             success = Windows.SetWindowState(binding.Hwnd, op);
         }
 
-        return new ActionResult
+        var wcRes = new ActionResult
         {
             Success = success,
             Action = $"window_control:{op}",
@@ -457,6 +475,8 @@ public sealed class PilotSession
             Verification = new VerificationResult { Status = success ? "verified" : "failed", Method = "l0_delivery", ElapsedMs = sw.ElapsedMilliseconds },
             ElapsedMs = sw.ElapsedMilliseconds
         };
+        RecordActionAudit(wcRes, binding);
+        return wcRes;
     }
 
     public ActionResult Click(
@@ -470,7 +490,7 @@ public sealed class PilotSession
         string? snapshotId = null,
         string? verify = null,
         ExpectSpec? expect = null)
-        => ClickInternal(refId, x, y, coordSpace, button, window, mode, snapshotId, verify, expect, pinnedBinding: null, expectedHudInstance: null);
+        => ClickInternal(refId, x, y, coordSpace, button, window, mode, snapshotId, verify, expect, pinnedBinding: null, expectedHudInstance: null, fgCtx: null);
 
     private ActionResult ClickInternal(
         string? refId,
@@ -484,10 +504,14 @@ public sealed class PilotSession
         string? verify,
         ExpectSpec? expect,
         TargetBinding? pinnedBinding,
-        string? expectedHudInstance)
+        string? expectedHudInstance,
+        ForegroundExecutionContext? fgCtx)
     {
         if (TryGetGuardFailure("click", out var blocked, out bool bgLock, out _, expectedHudInstance))
+        {
+            RecordActionAudit(blocked, pinnedBinding);
             return blocked;
+        }
 
         if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err))
             return Fail("click", err!.Value.code, err.Value.message);
@@ -521,10 +545,11 @@ public sealed class PilotSession
         }
 
         var beforeState = CapturePreActionUiaState(uiaEl, verify, expect);
-        var res = Input.Click(targetHwnd, screenX, screenY, button, uiaEl, highlight, mode ?? _defaultMode, bgLock, label);
+        var res = Input.Click(targetHwnd, screenX, screenY, button, uiaEl, highlight, mode ?? _defaultMode, bgLock, label, fgCtx);
         if (string.IsNullOrEmpty(res.TargetHwndHex) && binding != null) res.TargetHwndHex = binding.HwndHex;
 
-        ApplyVerification(res, binding, uiaEl, beforeState, verify, expect, typedText: null);
+        ApplyVerification(res, binding, uiaEl, beforeState, verify, expect, typedText: null, textMode: null);
+        RecordActionAudit(res, binding);
         return res;
     }
 
@@ -540,8 +565,11 @@ public sealed class PilotSession
         string? mode = null,
         string? snapshotId = null,
         string? verify = null,
-        ExpectSpec? expect = null)
-        => TypeTextInternal(text, refId, x, y, coordSpace, clearFirst, pressEnter, window, mode, snapshotId, verify, expect, pinnedBinding: null, expectedHudInstance: null);
+        ExpectSpec? expect = null,
+        string? textMode = null,
+        string? newlinePolicy = null,
+        bool allowSubmit = false)
+        => TypeTextInternal(text, refId, x, y, coordSpace, clearFirst, pressEnter, window, mode, snapshotId, verify, expect, textMode, newlinePolicy, allowSubmit, pinnedBinding: null, expectedHudInstance: null, fgCtx: null);
 
     private ActionResult TypeTextInternal(
         string text,
@@ -556,11 +584,18 @@ public sealed class PilotSession
         string? snapshotId,
         string? verify,
         ExpectSpec? expect,
+        string? textMode,
+        string? newlinePolicy,
+        bool allowSubmit,
         TargetBinding? pinnedBinding,
-        string? expectedHudInstance)
+        string? expectedHudInstance,
+        ForegroundExecutionContext? fgCtx)
     {
         if (TryGetGuardFailure("type", out var blocked, out bool bgLock, out _, expectedHudInstance))
+        {
+            RecordActionAudit(blocked, pinnedBinding);
             return blocked;
+        }
 
         if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err))
             return Fail("type", err!.Value.code, err.Value.message);
@@ -585,11 +620,26 @@ public sealed class PilotSession
             rect = new RectBox(sx - 2, sy - 2, 4, 4);
         }
 
+        string effectiveTextMode = clearFirst ? "replace" : (string.IsNullOrWhiteSpace(textMode) ? "insert" : textMode);
+        var typeOpts = new TypeInputOptions(
+            ClearFirst: clearFirst,
+            PressEnter: pressEnter,
+            TextMode: effectiveTextMode,
+            NewlinePolicy: newlinePolicy ?? "preserve",
+            AllowSubmit: allowSubmit,
+            Mode: mode ?? _defaultMode,
+            BackgroundOnlyLock: bgLock,
+            BaselineUserInputEpoch: fgCtx?.BaselineUserInputEpoch,
+            AbortOnUserInput: fgCtx?.AbortOnUserInput ?? true,
+            RestoreCursor: fgCtx?.RestoreCursor ?? true,
+            BrokerToken: fgCtx?.BrokerToken);
+
         var beforeState = CapturePreActionUiaState(uiaEl, verify, expect);
-        var res = Input.TypeText(targetHwnd, text, uiaEl, rect, clearFirst, pressEnter, mode ?? _defaultMode, bgLock);
+        var res = Input.TypeText(targetHwnd, text, uiaEl, rect, clearFirst, pressEnter, mode ?? _defaultMode, bgLock, typeOpts);
         if (string.IsNullOrEmpty(res.TargetHwndHex) && binding != null) res.TargetHwndHex = binding.HwndHex;
 
-        ApplyVerification(res, binding, uiaEl, beforeState, verify, expect, typedText: text);
+        ApplyVerification(res, binding, uiaEl, beforeState, verify, expect, typedText: text, textMode: effectiveTextMode);
+        RecordActionAudit(res, binding);
         return res;
     }
 
@@ -599,7 +649,7 @@ public sealed class PilotSession
         string? mode = null,
         bool allowSystemShortcut = false,
         string? snapshotId = null)
-        => HotkeyInternal(keys, window, mode, allowSystemShortcut, snapshotId, pinnedBinding: null, expectedHudInstance: null);
+        => HotkeyInternal(keys, window, mode, allowSystemShortcut, snapshotId, pinnedBinding: null, expectedHudInstance: null, fgCtx: null);
 
     private ActionResult HotkeyInternal(
         string keys,
@@ -608,18 +658,23 @@ public sealed class PilotSession
         bool allowSystemShortcut,
         string? snapshotId,
         TargetBinding? pinnedBinding,
-        string? expectedHudInstance)
+        string? expectedHudInstance,
+        ForegroundExecutionContext? fgCtx)
     {
         if (TryGetGuardFailure("hotkey", out var blocked, out bool bgLock, out _, expectedHudInstance))
+        {
+            RecordActionAudit(blocked, pinnedBinding);
             return blocked;
+        }
 
         if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out _, out _, out _, out var err))
             return Fail("hotkey", err!.Value.code, err.Value.message);
 
         IntPtr targetHwnd = binding?.Hwnd ?? IntPtr.Zero;
-        var res = Input.Hotkey(targetHwnd, keys, mode ?? _defaultMode, bgLock, allowSystemShortcut);
+        var res = Input.Hotkey(targetHwnd, keys, mode ?? _defaultMode, bgLock, allowSystemShortcut, fgCtx);
         if (string.IsNullOrEmpty(res.TargetHwndHex) && binding != null) res.TargetHwndHex = binding.HwndHex;
         res.Verification ??= new VerificationResult { Status = res.Success ? "verified" : "failed", Method = "l0_delivery" };
+        RecordActionAudit(res, binding);
         return res;
     }
 
@@ -633,7 +688,7 @@ public sealed class PilotSession
         string? window = null,
         string? mode = null,
         string? snapshotId = null)
-        => ScrollInternal(direction, amount, refId, x, y, coordSpace, window, mode, snapshotId, pinnedBinding: null, expectedHudInstance: null);
+        => ScrollInternal(direction, amount, refId, x, y, coordSpace, window, mode, snapshotId, pinnedBinding: null, expectedHudInstance: null, fgCtx: null);
 
     private ActionResult ScrollInternal(
         string direction,
@@ -646,10 +701,14 @@ public sealed class PilotSession
         string? mode,
         string? snapshotId,
         TargetBinding? pinnedBinding,
-        string? expectedHudInstance)
+        string? expectedHudInstance,
+        ForegroundExecutionContext? fgCtx)
     {
         if (TryGetGuardFailure("scroll", out var blocked, out bool bgLock, out _, expectedHudInstance))
+        {
+            RecordActionAudit(blocked, pinnedBinding);
             return blocked;
+        }
 
         if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err))
             return Fail("scroll", err!.Value.code, err.Value.message);
@@ -688,9 +747,10 @@ public sealed class PilotSession
             screenY = vs.CenterY;
         }
 
-        var res = Input.Scroll(targetHwnd, screenX, screenY, direction, amount, uiaEl, mode ?? _defaultMode, bgLock);
+        var res = Input.Scroll(targetHwnd, screenX, screenY, direction, amount, uiaEl, mode ?? _defaultMode, bgLock, fgCtx);
         if (string.IsNullOrEmpty(res.TargetHwndHex) && binding != null) res.TargetHwndHex = binding.HwndHex;
         res.Verification ??= new VerificationResult { Status = res.Success ? "verified" : "failed", Method = "l0_delivery" };
+        RecordActionAudit(res, binding);
         return res;
     }
 
@@ -701,7 +761,7 @@ public sealed class PilotSession
         string? window = null,
         string? mode = null,
         string? snapshotId = null)
-        => DragInternal(fromX, fromY, toX, toY, coordSpace, window, mode, snapshotId, pinnedBinding: null, expectedHudInstance: null);
+        => DragInternal(fromX, fromY, toX, toY, coordSpace, window, mode, snapshotId, pinnedBinding: null, expectedHudInstance: null, fgCtx: null);
 
     private ActionResult DragInternal(
         int fromX, int fromY,
@@ -711,10 +771,14 @@ public sealed class PilotSession
         string? mode,
         string? snapshotId,
         TargetBinding? pinnedBinding,
-        string? expectedHudInstance)
+        string? expectedHudInstance,
+        ForegroundExecutionContext? fgCtx)
     {
         if (TryGetGuardFailure("drag", out var blocked, out bool bgLock, out _, expectedHudInstance))
+        {
+            RecordActionAudit(blocked, pinnedBinding);
             return blocked;
+        }
 
         if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err))
             return Fail("drag", err!.Value.code, err.Value.message);
@@ -722,9 +786,10 @@ public sealed class PilotSession
         IntPtr targetHwnd = binding?.Hwnd ?? IntPtr.Zero;
         var (fx, fy) = MapToScreen(fromX, fromY, coordSpace, ctx, deltaX, deltaY);
         var (tx, ty) = MapToScreen(toX, toY, coordSpace, ctx, deltaX, deltaY);
-        var res = Input.Drag(targetHwnd, fx, fy, tx, ty, mode ?? _defaultMode, bgLock);
+        var res = Input.Drag(targetHwnd, fx, fy, tx, ty, mode ?? _defaultMode, bgLock, fgCtx);
         if (string.IsNullOrEmpty(res.TargetHwndHex) && binding != null) res.TargetHwndHex = binding.HwndHex;
         res.Verification ??= new VerificationResult { Status = res.Success ? "verified" : "failed", Method = "l0_delivery" };
+        RecordActionAudit(res, binding);
         return res;
     }
 
@@ -831,13 +896,19 @@ public sealed class PilotSession
         string? mode = null,
         bool snapshotAfter = true,
         SnapshotOptions? finalSnapshotOptions = null,
-        string? snapshotId = null)
+        string? snapshotId = null,
+        FocusPolicy? focusPolicy = null)
     {
         var sw = Stopwatch.StartNew();
         var batch = new BatchResult { TotalSteps = steps.Count };
+        var policy = focusPolicy ?? new FocusPolicy();
+        bool isBatchFocusScope = string.Equals(policy.Scope, "batch", StringComparison.OrdinalIgnoreCase);
+        bool wantConditionalRestore = string.Equals(policy.Restore, "if_safe", StringComparison.OrdinalIgnoreCase);
+        int maxLeaseMs = Math.Clamp(policy.MaxLeaseMs, 250, BrokerIpcConstants.HardMaxDesktopLeaseMs);
+        bool abortOnUser = policy.AbortOnUserInput;
 
         // 1. Unified safety guard at batch start (capture HUD InstanceId to catch mid-batch restarts)
-        if (TryGetGuardFailure("batch", out var guardFail, out _, out string? hudInstanceId))
+        if (TryGetGuardFailure("batch", out var guardFail, out bool bgLock, out string? hudInstanceId))
         {
             batch.Success = false;
             batch.ErrorCode = guardFail.ErrorCode;
@@ -848,7 +919,6 @@ public sealed class PilotSession
         }
 
         // 2. Pin ONE authoritative TargetBinding for ALL steps AND final snapshotAfter!
-        //    Prevents multi-window cross-routing (e.g. click -> A while Ctrl+S / snapshotAfter -> B).
         if (!TryResolveTargetContext(snapshotId, window, pinnedBinding: null, out var pinnedBinding, out _, out _, out _, out var bindErr))
         {
             batch.Success = false;
@@ -861,65 +931,227 @@ public sealed class PilotSession
 
         batch.BoundWindowHwndHex = pinnedBinding?.HwndHex;
 
-        foreach (var step in steps)
+        // 3. Acquire optional Broker desktop exclusive lease + batch focus lease
+        bool strictBgBatch = bgLock || string.Equals(mode ?? _defaultMode, "background", StringComparison.OrdinalIgnoreCase);
+        WindowInfoModel? originalFg = isBatchFocusScope ? Windows.GetForegroundWindowInfo() : null;
+        bool focusWasChangedForBatch = false;
+        bool userInterrupted = false;
+        string? leasedId = null;
+        ExecutionAuthorityToken? brokerToken = null;
+        long? baselineUserEpoch = Ownership?.UserInputEpoch;
+        var leaseClock = Stopwatch.StartNew();
+
+        if (!strictBgBatch && pinnedBinding != null)
         {
-            // Verify pinned window is still alive before each step
-            if (pinnedBinding != null && !Windows.IsWindowAlive(pinnedBinding.Hwnd, pinnedBinding.ProcessId))
+            var leaseResp = Hud.AcquireDesktopLease(pinnedBinding.Hwnd, pinnedBinding.ProcessId, pinnedBinding.ProcessName, maxLeaseMs);
+            if (leaseResp != null)
             {
-                var closedErr = Fail(step.Action, "window_closed", $"Bound window {pinnedBinding.HwndHex} ({pinnedBinding.Title}) closed mid-batch.");
-                batch.StepResults.Add(closedErr);
-                batch.Success = false;
-                batch.ErrorCode = closedErr.ErrorCode;
-                batch.Message = closedErr.Message;
-                batch.ElapsedMs = sw.ElapsedMilliseconds;
-                return batch;
-            }
+                if (!leaseResp.Ok || string.IsNullOrWhiteSpace(leaseResp.LeaseId))
+                {
+                    batch.Success = false;
+                    batch.ErrorCode = leaseResp.ErrorCode ?? "lease_busy";
+                    batch.Retryable = leaseResp.Retryable;
+                    batch.Message = leaseResp.Message ?? "Desktop exclusive lease rejected by Broker.";
+                    batch.StepResults.Add(Fail("batch", batch.ErrorCode, batch.Message));
+                    batch.ElapsedMs = sw.ElapsedMilliseconds;
+                    return batch;
+                }
 
-            ActionResult res = step.Action.ToLowerInvariant() switch
-            {
-                "click" => ClickInternal(step.RefId, step.X, step.Y, "snapshot", step.Button ?? "left", window, mode, snapshotId, step.Verify, step.Expect, pinnedBinding, hudInstanceId),
-                "type" => TypeTextInternal(step.Text ?? "", step.RefId, step.X, step.Y, "snapshot", step.ClearFirst, step.PressEnter, window, mode, snapshotId, step.Verify, step.Expect, pinnedBinding, hudInstanceId),
-                "hotkey" => HotkeyInternal(step.Keys ?? "", window, mode, step.AllowSystemShortcut, snapshotId, pinnedBinding, hudInstanceId),
-                "scroll" => ScrollInternal(step.Direction ?? "down", step.Amount, step.RefId, step.X, step.Y, "snapshot", window, mode, snapshotId, pinnedBinding, hudInstanceId),
-                "drag" => DragInternal(step.X ?? 0, step.Y ?? 0, step.ToX ?? 0, step.ToY ?? 0, "snapshot", window, mode, snapshotId, pinnedBinding, hudInstanceId),
-                "wait" => await WaitInternalAsync(step.WaitForText, step.TimeoutMs, window, snapshotId, pinnedBinding, hudInstanceId),
-                "focus" => FocusTargetInternal(window, snapshotId, pinnedBinding, hudInstanceId),
-                _ => Fail(step.Action, "unknown_action", $"Unknown batch action '{step.Action}'.")
-            };
-
-            batch.StepResults.Add(res);
-            if (!res.Success)
-            {
-                batch.Success = false;
-                batch.ErrorCode = res.ErrorCode;
-                batch.Message = res.Message;
-                batch.ElapsedMs = sw.ElapsedMilliseconds;
-                return batch;
-            }
-
-            batch.CompletedSteps++;
-
-            // Reuse DelayAfterMs budget if verification already waited
-            int remainingDelay = step.DelayAfterMs - (int)(res.Verification?.ElapsedMs ?? 0);
-            if (remainingDelay > 0)
-            {
-                await Task.Delay(Math.Min(remainingDelay, 5000));
+                leasedId = leaseResp.LeaseId;
+                batch.LeaseEpoch = leaseResp.LeaseEpoch;
+                baselineUserEpoch ??= leaseResp.UserInputEpoch;
+                brokerToken = new ExecutionAuthorityToken
+                {
+                    BrokerInstanceId = leaseResp.BrokerInstanceId ?? string.Empty,
+                    SessionId = leaseResp.SessionId ?? string.Empty,
+                    LeaseId = leaseResp.LeaseId,
+                    LeaseEpoch = leaseResp.LeaseEpoch,
+                    CapturedUserInputEpoch = baselineUserEpoch.Value,
+                    TargetHwnd = pinnedBinding.Hwnd,
+                    TargetPid = pinnedBinding.ProcessId,
+                    AbortOnUserInput = abortOnUser
+                };
             }
         }
 
-        batch.Success = true;
-        if (snapshotAfter)
+        try
         {
-            // CRITICAL: Always recapture the EXACT pinned batch binding, NEVER _latestEntry!
-            var opts = finalSnapshotOptions ?? new SnapshotOptions
+            if (isBatchFocusScope && !strictBgBatch && pinnedBinding != null)
             {
-                Window = pinnedBinding?.HwndHex ?? window ?? _latestEntry?.Binding?.HwndHex
-            };
-            if (pinnedBinding != null && string.IsNullOrWhiteSpace(opts.Window))
-                opts.Window = pinnedBinding.HwndHex;
+                if (abortOnUser && Ownership != null && baselineUserEpoch.HasValue && Ownership.HasUserIntervenedSince(baselineUserEpoch.Value))
+                {
+                    userInterrupted = true;
+                    return AbortBatchUserInterrupted(batch, sw);
+                }
 
-            batch.FinalSnapshot = await SnapshotAsync(opts);
+                if (originalFg == null || originalFg.Hwnd != pinnedBinding.Hwnd)
+                {
+                    if (!Windows.FocusWindow(pinnedBinding.Hwnd))
+                    {
+                        batch.Success = false;
+                        batch.ErrorCode = "focus_failed";
+                        batch.FocusRestored = false;
+                        batch.Message = $"Failed to acquire batch focus lease on window {pinnedBinding.HwndHex}.";
+                        batch.StepResults.Add(Fail("batch", "focus_failed", batch.Message));
+                        batch.ElapsedMs = sw.ElapsedMilliseconds;
+                        return batch;
+                    }
+                    focusWasChangedForBatch = true;
+                }
+            }
+
+            var fgCtx = new ForegroundExecutionContext(
+                BaselineUserInputEpoch: baselineUserEpoch,
+                AbortOnUserInput: abortOnUser,
+                RestoreCursor: !isBatchFocusScope,
+                SkipFocusIfAlreadyTarget: isBatchFocusScope,
+                BrokerToken: brokerToken);
+
+            foreach (var step in steps)
+            {
+                // Enforce batch lease hard deadline when in batch focus scope
+                if (isBatchFocusScope && !strictBgBatch && leaseClock.ElapsedMilliseconds > maxLeaseMs)
+                {
+                    var expErr = Fail(step.Action, "lease_expired", $"Batch focus lease exceeded maxLeaseMs={maxLeaseMs}ms.");
+                    batch.StepResults.Add(expErr);
+                    batch.Success = false;
+                    batch.ErrorCode = "lease_expired";
+                    batch.Message = expErr.Message;
+                    batch.ElapsedMs = sw.ElapsedMilliseconds;
+                    return batch;
+                }
+
+                // Enforce instant user takeover abort before every step!
+                if (abortOnUser && Ownership != null && baselineUserEpoch.HasValue &&
+                    (!Ownership.IsHealthy || Ownership.HasUserIntervenedSince(baselineUserEpoch.Value)))
+                {
+                    userInterrupted = true;
+                    return AbortBatchUserInterrupted(batch, sw);
+                }
+
+                // Verify pinned window is still alive before each step
+                if (pinnedBinding != null && !Windows.IsWindowAlive(pinnedBinding.Hwnd, pinnedBinding.ProcessId))
+                {
+                    var closedErr = Fail(step.Action, "window_closed", $"Bound window {pinnedBinding.HwndHex} ({pinnedBinding.Title}) closed mid-batch.");
+                    batch.StepResults.Add(closedErr);
+                    batch.Success = false;
+                    batch.ErrorCode = closedErr.ErrorCode;
+                    batch.Message = closedErr.Message;
+                    batch.ElapsedMs = sw.ElapsedMilliseconds;
+                    return batch;
+                }
+
+                ActionResult res = step.Action.ToLowerInvariant() switch
+                {
+                    "click" => ClickInternal(step.RefId, step.X, step.Y, "snapshot", step.Button ?? "left", window, mode, snapshotId, step.Verify, step.Expect, pinnedBinding, hudInstanceId, fgCtx),
+                    "type" => TypeTextInternal(step.Text ?? "", step.RefId, step.X, step.Y, "snapshot", step.ClearFirst, step.PressEnter, window, mode, snapshotId, step.Verify, step.Expect, step.TextMode, step.NewlinePolicy, step.AllowSubmit, pinnedBinding, hudInstanceId, fgCtx),
+                    "hotkey" => HotkeyInternal(step.Keys ?? "", window, mode, step.AllowSystemShortcut, snapshotId, pinnedBinding, hudInstanceId, fgCtx),
+                    "scroll" => ScrollInternal(step.Direction ?? "down", step.Amount, step.RefId, step.X, step.Y, "snapshot", window, mode, snapshotId, pinnedBinding, hudInstanceId, fgCtx),
+                    "drag" => DragInternal(step.X ?? 0, step.Y ?? 0, step.ToX ?? 0, step.ToY ?? 0, "snapshot", window, mode, snapshotId, pinnedBinding, hudInstanceId, fgCtx),
+                    "wait" => await WaitInternalAsync(step.WaitForText, step.TimeoutMs, window, snapshotId, pinnedBinding, hudInstanceId),
+                    "focus" => FocusTargetInternal(window, snapshotId, pinnedBinding, hudInstanceId),
+                    _ => Fail(step.Action, "unknown_action", $"Unknown batch action '{step.Action}'.")
+                };
+
+                batch.StepResults.Add(res);
+                if (!res.Success)
+                {
+                    if (res.ErrorCode == "user_interrupted")
+                    {
+                        userInterrupted = true;
+                        batch.Retryable = false;
+                        batch.FocusRestored = false;
+                        batch.CursorRestored = false;
+                    }
+                    batch.Success = false;
+                    batch.ErrorCode = res.ErrorCode;
+                    batch.Message = res.Message;
+                    batch.ElapsedMs = sw.ElapsedMilliseconds;
+                    return batch;
+                }
+
+                batch.CompletedSteps++;
+
+                // Reuse DelayAfterMs budget if verification already waited
+                int remainingDelay = step.DelayAfterMs - (int)(res.Verification?.ElapsedMs ?? 0);
+                if (remainingDelay > 0)
+                {
+                    await Task.Delay(Math.Min(remainingDelay, 5000));
+                }
+            }
+
+            long actionsCompletedQpc = Stopwatch.GetTimestamp();
+            long prevFrameSeq = _latestEntry?.Snapshot.FrameSequence ?? 0;
+
+            batch.Success = true;
+            if (snapshotAfter)
+            {
+                // CRITICAL (B04): Always recapture the EXACT pinned batch binding with freshness='after_action'
+                // so a cached pre-action frame is NEVER mistaken for post-action verification!
+                var opts = finalSnapshotOptions ?? new SnapshotOptions
+                {
+                    Window = pinnedBinding?.HwndHex ?? window ?? _latestEntry?.Binding?.HwndHex
+                };
+                if (pinnedBinding != null && string.IsNullOrWhiteSpace(opts.Window))
+                    opts.Window = pinnedBinding.HwndHex;
+
+                opts.Freshness = "after_action";
+                opts.AfterQpcTicks = actionsCompletedQpc;
+                opts.AfterFrameSequence = prevFrameSeq;
+
+                batch.FinalSnapshot = await SnapshotAsync(opts);
+            }
+            batch.ElapsedMs = sw.ElapsedMilliseconds;
+            return batch;
         }
+        finally
+        {
+            if (leasedId != null)
+            {
+                Hud.ReleaseDesktopLease(leasedId);
+            }
+
+            // Conditional safe focus restoration: ONLY restore if scope=batch, restore=if_safe,
+            // we actually switched focus, user NEVER intervened, original window is still alive
+            // with same PID, AND current foreground is STILL our pinned target!
+            if (isBatchFocusScope && wantConditionalRestore && focusWasChangedForBatch && !userInterrupted && originalFg != null && pinnedBinding != null)
+            {
+                bool userFree = !(abortOnUser && Ownership != null && baselineUserEpoch.HasValue && Ownership.HasUserIntervenedSince(baselineUserEpoch.Value));
+                var curFg = Windows.GetForegroundWindowInfo();
+                bool stillOnTarget = curFg != null && curFg.Hwnd == pinnedBinding.Hwnd;
+                bool origAlive = Windows.IsWindowAlive(originalFg.Hwnd, originalFg.ProcessId);
+
+                if (userFree && stillOnTarget && origAlive)
+                {
+                    batch.FocusRestored = Windows.FocusWindow(originalFg.Hwnd);
+                }
+                else
+                {
+                    batch.FocusRestored = false;
+                }
+            }
+        }
+    }
+
+    private static BatchResult AbortBatchUserInterrupted(BatchResult batch, Stopwatch sw)
+    {
+        batch.Success = false;
+        batch.ErrorCode = "user_interrupted";
+        batch.Retryable = false;
+        batch.FocusRestored = false;
+        batch.CursorRestored = false;
+        batch.Message = "User or external input took over; batch aborted immediately without restoring focus or cursor.";
+        batch.StepResults.Add(new ActionResult
+        {
+            Success = false,
+            Action = "batch",
+            Delivery = "interrupted",
+            ErrorCode = "user_interrupted",
+            Retryable = false,
+            FocusRestored = false,
+            CursorRestored = false,
+            Message = batch.Message
+        });
         batch.ElapsedMs = sw.ElapsedMilliseconds;
         return batch;
     }
@@ -1225,7 +1457,8 @@ public sealed class PilotSession
         PreActionUiaState? before,
         string? verify,
         ExpectSpec? expect,
-        string? typedText)
+        string? typedText,
+        string? textMode)
     {
         if (!res.Success)
         {
@@ -1256,6 +1489,10 @@ public sealed class PilotSession
             return;
         }
 
+        // Preserve staged verification already performed by InputEngine Tier 1A ValuePattern
+        if (res.Verification != null && string.Equals(res.Verification.Method, "uia_readback_staged", StringComparison.Ordinal))
+            return;
+
         // L1 Automatic lightweight probe (single-element UIA readback, ~5-20ms, zero full tree walk!)
         if (mode is "auto" or "l1" && uiaEl != null)
         {
@@ -1265,12 +1502,14 @@ public sealed class PilotSession
                 if (typedText != null && uiaEl.TryGetCurrentPattern(ValuePattern.Pattern, out object? vo) && vo is ValuePattern vp)
                 {
                     string afterVal = vp.Current.Value ?? string.Empty;
-                    bool matched = afterVal.Contains(typedText, StringComparison.Ordinal);
+                    var verdict = TypeVerification.EvaluateValueReadback(before?.Value, afterVal, typedText, textMode ?? "insert");
                     res.Verification = new VerificationResult
                     {
-                        Status = matched ? "verified" : "unknown",
+                        Status = verdict == ValueReadbackVerdict.Matched ? "verified" : "unknown",
                         Method = "uia_readback",
-                        Detail = matched ? "ValuePattern contains typed text." : $"ValuePattern after type was '{Truncate(afterVal, 40)}'.",
+                        Detail = verdict == ValueReadbackVerdict.Matched
+                            ? "ValuePattern matched expected text delta."
+                            : $"ValuePattern readback verdict={verdict}.",
                         ElapsedMs = vsw.ElapsedMilliseconds
                     };
                     return;
@@ -1407,7 +1646,7 @@ public sealed class PilotSession
                         {
                             var fg = Windows.GetForegroundWindowInfo();
                             lastObserved = fg?.HwndHex ?? "none";
-                            if (fg != null && (fg.Hwnd == binding.Hwnd || (binding.ProcessId > 0 && fg.ProcessId == binding.ProcessId)))
+                            if (fg != null && WindowOwnership.IsApprovedForegroundTarget(binding.Hwnd, fg.Hwnd))
                                 return new VerificationResult { Status = "verified", Method = "focus_check", Detail = $"Foreground={fg.HwndHex}", ElapsedMs = sw.ElapsedMilliseconds };
                         }
                         break;
@@ -1506,6 +1745,27 @@ public sealed class PilotSession
             sb.AppendLine($"[{el.RefId}] {el.ControlType}{namePart}{valPart}{statePart}{patPart} @{ix},{iy}");
         }
         return sb.ToString().TrimEnd();
+    }
+
+    private void RecordActionAudit(ActionResult res, TargetBinding? binding)
+    {
+        Audit.Record(new AuditEvent
+        {
+            ActionId = AuditLogger.NextActionId(),
+            Agent = Hud.AgentName,
+            SessionId = Hud.SessionId,
+            BrokerInstanceId = Hud.BrokerInstanceId ?? _lastSeenHudInstanceId,
+            LeaseEpoch = Hud.LastKnownLeaseEpoch,
+            UserInputEpoch = Ownership?.UserInputEpoch ?? Hud.LastKnownUserInputEpoch,
+            TargetHwnd = res.TargetHwndHex ?? binding?.HwndHex,
+            TargetProcess = binding?.ProcessName,
+            Action = res.Action,
+            Delivery = res.Delivery,
+            VerificationStatus = res.Verification?.Status ?? "not_requested",
+            Success = res.Success,
+            ErrorCode = res.ErrorCode,
+            ElapsedMs = res.ElapsedMs
+        });
     }
 
     private static SnapshotResult SnapshotError(string code, string message, long elapsedMs) => new()

@@ -109,7 +109,7 @@ public sealed class McpServer
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "winpilot",
-                ["version"] = "0.2.3"
+                ["version"] = "0.3.0"
             }
         };
     }
@@ -153,7 +153,9 @@ public sealed class McpServer
                         ["cropX"] = Prop("integer", "Optional 1:1 zoom crop left X (in prior snapshot or window pixels)."),
                         ["cropY"] = Prop("integer", "Optional 1:1 zoom crop top Y."),
                         ["cropWidth"] = Prop("integer", "Optional 1:1 zoom crop width."),
-                        ["cropHeight"] = Prop("integer", "Optional 1:1 zoom crop height.")
+                        ["cropHeight"] = Prop("integer", "Optional 1:1 zoom crop height."),
+                        ["freshness"] = Prop("string", "WGC CaptureSessionPool freshness: 'latest' (default, fastest warm hit), 'fresh' (wait for frame after request start), or 'after_action'."),
+                        ["freshnessTimeoutMs"] = Prop("integer", "Max wait ms for 'fresh'/'after_action' WGC frame (default 350).")
                     }
                 }),
 
@@ -196,6 +198,9 @@ public sealed class McpServer
                         ["coordSpace"] = Prop("string", "'snapshot' (default) or 'screen'."),
                         ["clearFirst"] = Prop("boolean", "Clear existing content first (default false)."),
                         ["pressEnter"] = Prop("boolean", "Press Enter after typing (default false)."),
+                        ["textMode"] = Prop("string", "Write verification semantics: 'insert' (default), 'replace', or 'append'."),
+                        ["newlinePolicy"] = Prop("string", "Multiline '\\n' handling: 'preserve' (default: Shift+Enter on chat/modern editors to prevent accidental submit), 'shift_enter', 'enter', or 'reject'."),
+                        ["allowSubmit"] = Prop("boolean", "Allow raw Enter newlines when newlinePolicy='enter' (default false)."),
                         ["window"] = Prop("string", "Optional target window selector."),
                         ["snapshotId"] = Prop("string", "Optional snapshotId."),
                         ["mode"] = Prop("string", "'auto' (default), 'background', or 'foreground'."),
@@ -279,7 +284,12 @@ public sealed class McpServer
                         ["window"] = Prop("string", "Optional target window selector."),
                         ["snapshotId"] = Prop("string", "Optional snapshotId for step refs/coordinates."),
                         ["mode"] = Prop("string", "'auto' (default), 'background', or 'foreground'."),
-                        ["snapshotAfter"] = Prop("boolean", "Capture fresh snapshot after all steps (default true).")
+                        ["snapshotAfter"] = Prop("boolean", "Capture fresh post-action snapshot after all steps (default true, uses freshness='after_action')."),
+                        ["focusPolicy"] = new JsonObject
+                        {
+                            ["type"] = "object",
+                            ["description"] = "Optional batch focus lease policy: { scope: 'step'|'batch', restore: 'if_safe'|'never', maxLeaseMs: 250..3000, abortOnUserInput: true }."
+                        }
                     }
                 }),
 
@@ -326,8 +336,10 @@ public sealed class McpServer
                     ["required"] = new JsonArray("command"),
                     ["properties"] = new JsonObject
                     {
-                        ["command"] = Prop("string", "'show', 'hide', 'status', 'pause', 'resume', 'stop', 'set_agent', 'set_mode', 'set_language', or 'demo'."),
-                        ["agentName"] = Prop("string", "HUD display name (default 'Gemini')."),
+                        ["command"] = Prop("string", "'show', 'hide', 'status', 'pause', 'resume', 'stop', 'pause_agent', 'resume_agent', 'set_agent', 'set_mode', 'set_language', or 'demo'."),
+                        ["agentName"] = Prop("string", "HUD display name (default 'Gemini'; '白序'/'BaiXu'/'Codex' auto-selects dragon theme)."),
+                        ["cursorTheme"] = Prop("string", "Virtual cursor & aura theme: 'gemini' (blue-violet-pink star-wing) or 'dragon' (moon-white & ice-blue petite dragon wing)."),
+                        ["sessionId"] = Prop("string", "Optional target agent sessionId for pause_agent/resume_agent."),
                         ["actionText"] = Prop("string", "Optional status subtitle."),
                         ["mode"] = Prop("string", "'auto', 'background', or 'foreground'."),
                         ["backgroundOnlyLock"] = Prop("boolean", "Lock strict background-only execution."),
@@ -394,7 +406,9 @@ public sealed class McpServer
             CropX = IntOpt(args, "cropX"),
             CropY = IntOpt(args, "cropY"),
             CropWidth = IntOpt(args, "cropWidth"),
-            CropHeight = IntOpt(args, "cropHeight")
+            CropHeight = IntOpt(args, "cropHeight"),
+            Freshness = Str(args, "freshness") ?? "latest",
+            FreshnessTimeoutMs = Int(args, "freshnessTimeoutMs", 350)
         };
 
         var snap = await _session.SnapshotAsync(opts);
@@ -431,7 +445,10 @@ public sealed class McpServer
             mode: Str(args, "mode"),
             snapshotId: Str(args, "snapshotId"),
             verify: Str(args, "verify"),
-            expect: ParseExpect(args));
+            expect: ParseExpect(args),
+            textMode: Str(args, "textMode"),
+            newlinePolicy: Str(args, "newlinePolicy"),
+            allowSubmit: Bool(args, "allowSubmit", false));
         return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: !res.Success);
     }
 
@@ -487,7 +504,8 @@ public sealed class McpServer
             window: Str(args, "window"),
             mode: Str(args, "mode"),
             snapshotAfter: Bool(args, "snapshotAfter", true),
-            snapshotId: Str(args, "snapshotId"));
+            snapshotId: Str(args, "snapshotId"),
+            focusPolicy: ParseFocusPolicy(args));
 
         var content = new JsonArray();
         var sb = new StringBuilder();
@@ -498,9 +516,13 @@ public sealed class McpServer
             result.TotalSteps,
             result.ErrorCode,
             result.Message,
+            result.Retryable,
+            result.FocusRestored,
+            result.CursorRestored,
             result.BoundWindowHwndHex,
+            result.LeaseEpoch,
             result.ElapsedMs,
-            steps = result.StepResults.Select(s => new { s.Action, s.Success, s.Delivery, s.ErrorCode, s.SuspectedCause, s.TargetHwndHex, s.Verification, s.ElapsedMs, s.Message })
+            steps = result.StepResults.Select(s => new { s.Action, s.Success, s.Delivery, s.ErrorCode, s.SuspectedCause, s.Retryable, s.FocusRestored, s.CursorRestored, s.TargetHwndHex, s.Verification, s.ElapsedMs, s.Message })
         };
         sb.AppendLine(JsonSerializer.Serialize(header, JsonOpts));
 
@@ -564,6 +586,9 @@ public sealed class McpServer
         string? agent = Str(args, "agentName");
         if (!string.IsNullOrWhiteSpace(agent)) _session.Hud.AgentName = agent;
 
+        string? cursorTheme = Str(args, "cursorTheme");
+        if (!string.IsNullOrWhiteSpace(cursorTheme)) _session.Hud.CursorTheme = cursorTheme;
+
         string? mode = Str(args, "mode");
         if (!string.IsNullOrWhiteSpace(mode)) _session.DefaultMode = mode;
 
@@ -581,6 +606,7 @@ public sealed class McpServer
             {
                 Type = "show",
                 AgentName = _session.Hud.AgentName,
+                CursorTheme = _session.Hud.CursorTheme,
                 ActionText = WinPilotStrings.Current.DemoRunning,
                 ModeLabel = _session.DefaultMode,
                 Language = language,
@@ -609,7 +635,9 @@ public sealed class McpServer
         var resp = _session.Hud.Send(new HudCommand
         {
             Type = ipcType,
+            SessionId = Str(args, "sessionId"),
             AgentName = _session.Hud.AgentName,
+            CursorTheme = _session.Hud.CursorTheme,
             ActionText = Str(args, "actionText"),
             ModeLabel = mode,
             BackgroundOnlyLock = bgLock,
@@ -665,6 +693,13 @@ public sealed class McpServer
     {
         if (args["expect"] is not JsonObject expObj) return null;
         try { return JsonSerializer.Deserialize<ExpectSpec>(expObj.ToJsonString(), JsonOpts); }
+        catch { return null; }
+    }
+
+    private static FocusPolicy? ParseFocusPolicy(JsonObject args)
+    {
+        if (args["focusPolicy"] is not JsonObject fpObj) return null;
+        try { return JsonSerializer.Deserialize<FocusPolicy>(fpObj.ToJsonString(), JsonOpts); }
         catch { return null; }
     }
 

@@ -51,9 +51,9 @@
   - `CacheRequest` 加速的 UIA 遍历（`e1`、`e2`...），专门针对 Qt5/Qt6 与 Electron 做了布局容器去噪；当可交互控件稀少时自动启用系统离线 `Windows.Media.Ocr` 兜底（`o1`、`o2`...）。
   - 原生 UTF-8 精简控件摘要（密集表单 Token 载荷缩减 >70%）、Set-of-Mark 标注、边缘坐标标尺，以及 **1:1 局部裁剪放大**（`cropX/Y/Width/Height`）。
   - **6 槽 `snapshotId` 多窗口缓存环**：自动补偿窗口拖拽位移，并在窗口被缩放时安全提示重拍。
-- **原生 MCP 图像返回 + 批量动作执行**：
-  - 截图直接以原生 MCP `image` 块返回，也支持 ~70ms 极速纯 UIA 无图快照（`includeScreenshot: false`）。
-  - 通过 `winpilot_batch` 在单次工具调用中串行执行多步操作（`点击 -> 输入 -> 快捷键 -> 等待 -> 快照`），大幅减少大模型往返次数。
+- **原生 MCP 图像 + 多 Agent Broker 协调器 + Batch 焦点租约 + 脱敏审计（v0.3.0）**：
+  - 截图直接以原生 MCP `image` 块返回，内置单所有者 WGC **`CaptureSessionPool`**（热命中 ~3ms，并支持 `freshness: "after_action"` 确保动作后新鲜帧），亦支持纯 UIA 无图快照（`includeScreenshot: false`）。
+  - 常驻 **`WinPilot.Broker.v2`** 长连接多 Agent 协调器：内核校验客户端 PID、单调 `LeaseEpoch` 桌面互斥租约（硬上限 3000ms）、管道断连/进程退出四重孤儿回收、独立线程低级输入归属监视器（`WH_KEYBOARD_LL`/`WH_MOUSE_LL` + `dwExtraInfo` 标记，主人动键鼠瞬间 `user_interrupted` 让位不回拉）、`gemini` / `dragon` 双主题虚拟光标、`focusPolicy` 批处理焦点租约、分阶段 `ValuePattern` 自愈与 `Shift+Enter` 防误发多行保护，以及严格白名单脱敏 JSONL 审计日志（`%LOCALAPPDATA%\WinPilot\audit.jsonl`）。
 
 ## 快速开始
 

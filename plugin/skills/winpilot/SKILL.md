@@ -44,7 +44,17 @@ WinPilot keeps an **independent Virtual AI Cursor** on the overlay while minimiz
 
 ## Typing & Chinese / Unicode Safety
 
-- `winpilot_type` automatically uses UIA `ValuePattern`, background `WM_CHAR`, `SendInput(KEYEVENTF_UNICODE)`, or clipboard-preserving paste (`Ctrl+V` with original clipboard restored) so Chinese/Unicode text lands cleanly regardless of active IME state.
+- `winpilot_type` automatically uses UIA `ValuePattern` (with staged 15/45/100ms exact-delta readback and seamless Tier 2 fallback in `auto` mode), background `WM_CHAR`, tagged chunked `SendInput(KEYEVENTF_UNICODE)`, or clipboard-preserving paste (`Ctrl+V` with original clipboard restored) so Chinese/Unicode text lands cleanly regardless of active IME state.
+- For multi-line text in chat/Electron editors, `newlinePolicy: "preserve"` (default) safely emits **`Shift+Enter`** for embedded `\n` so drafts are never accidentally submitted (use `pressEnter: true` to submit explicitly).
+- Use `textMode` (`"insert"` | `"replace"` | `"append"`) for exact delta readback verification.
+
+## Multi-Agent Broker, Batch Focus Lease & Dual-Theme Cursors (v0.3.0)
+
+- The resident HUD process hosts an authoritative **`WinPilot.Broker.v2`** persistent pipe coordinator with OS-verified client PIDs, monotonic `LeaseEpoch` desktop-exclusive leases (hard max 3000ms), automatic orphan revocation on pipe EOF / client exit, and a dedicated low-level input ownership monitor (`WH_KEYBOARD_LL` + `WH_MOUSE_LL` + `dwExtraInfo` tag) that immediately aborts foreground actions (`user_interrupted`, `retryable: false`, without restoring cursor/focus) the moment the user or another tool touches input.
+- Pass `focusPolicy: { scope: "batch", restore: "if_safe", maxLeaseMs: 3000, abortOnUserInput: true }` to `winpilot_batch` to hold focus across multi-step menu/dialog sequences and conditionally restore the user's original window only when safe.
+- Pass `freshness: "latest" | "fresh" | "after_action"` to `winpilot_snapshot` to leverage the single-owner WGC **`CaptureSessionPool`** (~3ms warm hits, guaranteed fresh post-action frames on `snapshotAfter`).
+- Dual-theme cursors: `gemini` (blue-violet-pink star-wing) and `dragon` (moon-white `#F4F7FF` & ice-blue `#8DDEFF` petite dragon-wing, auto-selected for `白序`/`BaiXu`/`Codex` or via `cursorTheme: "dragon"` / `--cursor-theme dragon`).
+- Whitelist-redacted audit events are written to `%LOCALAPPDATA%\WinPilot\audit.jsonl` (metadata only — never logs typed text, window titles, clipboard data, or screenshots).
 
 ## Multi-Language HUD (Auto-Follows Antigravity)
 

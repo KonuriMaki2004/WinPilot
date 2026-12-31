@@ -1,9 +1,13 @@
 using System.IO;
 using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Threading;
+using WinPilot.Core.Automation;
+using WinPilot.Core.Broker;
 using WinPilot.Core.Ipc;
 using WinPilot.Core.Localization;
 using WinPilot.Core.Models;
@@ -27,29 +31,20 @@ public partial class App : Application
     private DispatcherTimer? _localeReloadDebounce;
     private readonly List<FileSystemWatcher> _configWatchers = new();
 
-    private readonly string _instanceId = Guid.NewGuid().ToString("N")[..12];
-    private long _stateEpoch = 1;
+    // Independent Broker + Low-Level Input Ownership Monitor (never blocked by WPF Dispatcher!)
+    private InputOwnershipMonitor? _ownershipMonitor;
+    private WinPilotBroker? _broker;
+    private BrokerPipeServer? _brokerPipeServer;
+    private WindowManager? _brokerWindows;
+    private InputEngine? _brokerInput;
 
     private string _agentName = "Gemini";
+    private string _cursorTheme = "gemini";
     private string _actionText = string.Empty;
     private bool _hasCustomActionText;
     private string _modeLabel = "auto";
     private string _activeLangTag = "en";
     private bool _visible;
-
-    // Separate authoritative user locks (only mutable via physical HUD buttons / Ctrl+Alt+Esc hotkey)
-    // from model-level pause/stop/bg-lock preferences so MCP agents can NEVER unlock user safety restrictions!
-    private bool _userPaused;
-    private bool _userStopped;
-    private bool _userBgOnlyLock;
-    private bool _modelPaused;
-    private bool _modelStopped;
-    private bool _modelBgOnlyLock;
-
-    private bool EffectivePaused => _userPaused || _modelPaused;
-    private bool EffectiveStopped => _userStopped || _modelStopped;
-    private bool EffectiveBgOnlyLock => _userBgOnlyLock || _modelBgOnlyLock;
-
     private bool _stayVisible;
     private DateTime _lastActivityUtc = DateTime.UtcNow;
 
@@ -66,10 +61,13 @@ public partial class App : Application
         }
 
         bool showImmediately = false;
+        string? explicitTheme = null;
         for (int i = 0; i < e.Args.Length; i++)
         {
             if (e.Args[i] == "--agent-name" && i + 1 < e.Args.Length)
                 _agentName = e.Args[++i];
+            else if (e.Args[i] == "--cursor-theme" && i + 1 < e.Args.Length)
+                explicitTheme = e.Args[++i];
             else if (e.Args[i] == "--lang" && i + 1 < e.Args.Length)
                 AppLocaleResolver.OverrideLanguage = e.Args[++i];
             else if (e.Args[i] == "--show")
@@ -80,6 +78,23 @@ public partial class App : Application
                 _stayVisible = true;
             }
         }
+        _cursorTheme = CursorThemeResolver.Resolve(_agentName, explicitTheme);
+
+        // 1. Start independent Input Ownership Monitor (dedicated hook thread) + Multi-Agent Broker
+        _ownershipMonitor = new InputOwnershipMonitor(startHooks: true);
+        _broker = new WinPilotBroker(_ownershipMonitor, enableWatchdog: true);
+        _broker.UpdateVisualMetadata(null, _agentName, _cursorTheme, null, _modeLabel);
+        _broker.StateChanged += () => Dispatcher.BeginInvoke(RefreshUi);
+
+        // Authoritative Broker-side foreground input executor (runs outside WPF Dispatcher!)
+        _brokerWindows = new WindowManager();
+        var localVisualSink = new BrokerLocalVisualSink(this);
+        _brokerInput = new InputEngine(_brokerWindows, localVisualSink, _ownershipMonitor, isBrokerExecutor: true);
+        _brokerPipeServer = new BrokerPipeServer(
+            _broker,
+            ExecuteBrokerForegroundAction,
+            cmd => Dispatcher.BeginInvoke(() => HandleCommand(cmd)));
+        _brokerPipeServer.Start();
 
         var initialLocale = AppLocaleResolver.Resolve(forceRefresh: true);
         _activeLangTag = initialLocale.Tag;
@@ -89,53 +104,39 @@ public partial class App : Application
 
         _pillWindow.PauseToggled += () =>
         {
-            _stateEpoch++;
-            if (EffectiveStopped)
-            {
-                _userStopped = false;
-                _modelStopped = false;
-                _userPaused = false;
-                _modelPaused = false;
-            }
-            else if (EffectivePaused)
-            {
-                _userPaused = false;
-                _modelPaused = false;
-            }
-            else
-            {
-                _userPaused = true;
-            }
+            _broker.TriggerUserPauseToggle();
             RefreshUi();
         };
 
         _pillWindow.StopRequested += () =>
         {
-            _stateEpoch++;
-            _userStopped = true;
-            _userPaused = true;
+            _broker.TriggerUserEmergencyStop();
             _stayVisible = false;
             RefreshUi();
             var hideDelay = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
             hideDelay.Tick += (_, _) =>
             {
                 hideDelay.Stop();
-                if (_userStopped) HideHud();
+                if (_broker.EffectiveStopped) HideHud();
             };
             hideDelay.Start();
         };
 
         _pillWindow.BackgroundLockToggled += () =>
         {
-            _stateEpoch++;
-            _userBgOnlyLock = !_userBgOnlyLock;
-            if (!_userBgOnlyLock) _modelBgOnlyLock = false;
+            _broker.TriggerUserBackgroundLockToggle();
+            RefreshUi();
+        };
+
+        _pillWindow.AgentPauseToggled += sid =>
+        {
+            _broker.TriggerUserAgentPauseToggle(sid);
             RefreshUi();
         };
 
         var primary = DpiHelper.GetMonitors().FirstOrDefault(m => m.IsPrimary)
                       ?? new MonitorInfoModel { Bounds = DpiHelper.GetVirtualScreenBounds(), DpiScale = 1.0 };
-        _borderWindow.SetAgentName(_agentName);
+        _borderWindow.SetAgentIdentity(_agentName, _cursorTheme);
         _borderWindow.SetMonitor(primary.Bounds, primary.DpiScale);
         RefreshUi();
 
@@ -150,13 +151,14 @@ public partial class App : Application
         _idleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         _idleTimer.Tick += (_, _) =>
         {
-            if (!_stayVisible && _visible && !EffectivePaused && !EffectiveStopped && (DateTime.UtcNow - _lastActivityUtc).TotalSeconds > 45)
+            if (!_stayVisible && _visible && !_broker.EffectivePaused && !_broker.EffectiveStopped && (DateTime.UtcNow - _lastActivityUtc).TotalSeconds > 45)
             {
                 HideHud();
             }
         };
         _idleTimer.Start();
 
+        // 2. Start legacy WinPilot.Hud.v1 pipe (all state mutations unified into _broker!)
         _pipeCts = new CancellationTokenSource();
         _ = Task.Run(() => RunPipeServerAsync(_pipeCts.Token));
     }
@@ -164,14 +166,130 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         _pipeCts?.Cancel();
+        _brokerPipeServer?.Dispose();
+        _broker?.Dispose();
+        _ownershipMonitor?.Dispose();
         foreach (var w in _configWatchers)
         {
             try { w.Dispose(); } catch { }
         }
         _configWatchers.Clear();
-        _singleInstanceMutex?.ReleaseMutex();
+        try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
         _singleInstanceMutex?.Dispose();
         base.OnExit(e);
+    }
+
+    private ActionResult ExecuteBrokerForegroundAction(BrokerRequest req, ExecutionAuthorityToken token)
+    {
+        if (_brokerInput == null || _brokerWindows == null)
+        {
+            return new ActionResult
+            {
+                Success = false,
+                Action = req.InputAction ?? "unknown",
+                Delivery = "error",
+                ErrorCode = "executor_unavailable",
+                Message = "Broker input executor not initialized."
+            };
+        }
+
+        IntPtr targetHwnd = token.TargetHwnd;
+        string act = (req.InputAction ?? string.Empty).Trim().ToLowerInvariant();
+        bool forceFg = string.Equals(req.Mode, "foreground", StringComparison.OrdinalIgnoreCase);
+
+        var fgCtx = new ForegroundExecutionContext(
+            BaselineUserInputEpoch: token.CapturedUserInputEpoch,
+            AbortOnUserInput: token.AbortOnUserInput,
+            RestoreCursor: !forceFg,
+            SkipFocusIfAlreadyTarget: false);
+
+        return act switch
+        {
+            "click" => _brokerInput.ExecuteForegroundClick(
+                targetHwnd,
+                req.X ?? 0,
+                req.Y ?? 0,
+                req.Button ?? "left",
+                forceFg,
+                req.HighlightRect,
+                fgCtx),
+
+            "type" => ExecuteBrokerForegroundType(targetHwnd, req, forceFg, fgCtx),
+
+            "hotkey" => _brokerInput.Hotkey(
+                targetHwnd,
+                req.Keys ?? string.Empty,
+                mode: "foreground",
+                backgroundOnlyLock: false,
+                allowSystemShortcut: req.AllowSystemShortcut,
+                fgCtx: fgCtx),
+
+            "scroll" => _brokerInput.Scroll(
+                targetHwnd,
+                req.X ?? 0,
+                req.Y ?? 0,
+                req.Direction ?? "down",
+                req.Amount,
+                uiaElement: null,
+                mode: "foreground",
+                backgroundOnlyLock: false,
+                fgCtx: fgCtx),
+
+            "drag" => _brokerInput.Drag(
+                targetHwnd,
+                req.X ?? 0,
+                req.Y ?? 0,
+                req.ToX ?? 0,
+                req.ToY ?? 0,
+                mode: "foreground",
+                backgroundOnlyLock: false,
+                fgCtx: fgCtx),
+
+            _ => new ActionResult
+            {
+                Success = false,
+                Action = act,
+                Delivery = "error",
+                ErrorCode = "unknown_action",
+                Message = $"Unknown Broker foreground action '{act}'."
+            }
+        };
+    }
+
+    private ActionResult ExecuteBrokerForegroundType(
+        IntPtr targetHwnd,
+        BrokerRequest req,
+        bool forceFg,
+        ForegroundExecutionContext fgCtx)
+    {
+        string text = req.Text ?? string.Empty;
+        string procName = targetHwnd != IntPtr.Zero ? (_brokerWindows?.BuildWindowInfo(targetHwnd)?.ProcessName ?? "") : "";
+        string winClass = targetHwnd != IntPtr.Zero ? Win32.GetWindowClass(targetHwnd) : "";
+        var mlPlan = TypeVerification.PlanMultilineStrategy(
+            text, procName, winClass, req.NewlinePolicy ?? "preserve", req.PressEnter, req.AllowSubmit, strictBackground: false);
+
+        if (mlPlan.Strategy == MultilineDeliveryStrategy.Unsupported)
+        {
+            return new ActionResult
+            {
+                Success = false,
+                Action = "type",
+                Delivery = "blocked",
+                ErrorCode = mlPlan.ErrorCode ?? "multiline_input_unsupported",
+                Retryable = false,
+                Message = mlPlan.Message ?? "Multiline input rejected."
+            };
+        }
+
+        return _brokerInput!.ExecuteForegroundType(
+            targetHwnd,
+            text,
+            req.HighlightRect,
+            req.ClearFirst,
+            req.PressEnter,
+            mlPlan.Strategy == MultilineDeliveryStrategy.ShiftEnter,
+            forceFg,
+            fgCtx);
     }
 
     private void SetupAntigravityConfigWatchers()
@@ -226,10 +344,7 @@ public partial class App : Application
                 watcher.Renamed += (_, ev) => TriggerIfMatch(ev.Name);
                 _configWatchers.Add(watcher);
             }
-            catch
-            {
-                // Watching is best-effort; HandleCommand/ShowHud also refreshes dynamically.
-            }
+            catch { }
         }
     }
 
@@ -240,17 +355,11 @@ public partial class App : Application
             NamedPipeServerStream? server = null;
             try
             {
-                server = new NamedPipeServerStream(
-                    HudIpcConstants.PipeName,
-                    PipeDirection.InOut,
-                    NamedPipeServerStream.MaxAllowedServerInstances,
-                    PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous);
-
+                server = CreateSecuredLegacyPipe();
                 await server.WaitForConnectionAsync(ct);
 
                 var connected = server;
-                server = null; // ownership transferred to client task
+                server = null;
                 _ = Task.Run(() => HandlePipeClientAsync(connected, ct), ct);
             }
             catch (OperationCanceledException)
@@ -263,6 +372,37 @@ public partial class App : Application
                 server?.Dispose();
                 await Task.Delay(50, ct);
             }
+        }
+    }
+
+    private static NamedPipeServerStream CreateSecuredLegacyPipe()
+    {
+        try
+        {
+            var ps = new PipeSecurity();
+            var currentSid = WindowsIdentity.GetCurrent().User;
+            if (currentSid != null)
+            {
+                ps.AddAccessRule(new PipeAccessRule(currentSid, PipeAccessRights.FullControl, AccessControlType.Allow));
+            }
+            return NamedPipeServerStreamAcl.Create(
+                HudIpcConstants.PipeName,
+                PipeDirection.InOut,
+                NamedPipeServerStream.MaxAllowedServerInstances,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous,
+                inBufferSize: 8192,
+                outBufferSize: 8192,
+                pipeSecurity: ps);
+        }
+        catch
+        {
+            return new NamedPipeServerStream(
+                HudIpcConstants.PipeName,
+                PipeDirection.InOut,
+                NamedPipeServerStream.MaxAllowedServerInstances,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous);
         }
     }
 
@@ -286,21 +426,24 @@ public partial class App : Application
                     await writer.WriteLineAsync(JsonSerializer.Serialize(response, JsonOpts).AsMemory(), connCts.Token);
                 }
             }
-            catch
-            {
-                // Ignore disconnected or timed-out client pipes cleanly
-            }
+            catch { }
         }
     }
 
     private HudStatusResponse HandleCommand(HudCommand? cmd)
     {
-        if (cmd == null) return BuildStatus();
+        if (cmd == null || _broker == null) return BuildStatus();
 
         if (!string.IsNullOrWhiteSpace(cmd.AgentName))
         {
-            _agentName = cmd.AgentName;
-            _borderWindow?.SetAgentName(_agentName);
+            _agentName = cmd.AgentName.Trim();
+            _cursorTheme = CursorThemeResolver.Resolve(_agentName, cmd.CursorTheme);
+            _borderWindow?.SetAgentIdentity(_agentName, _cursorTheme);
+        }
+        else if (!string.IsNullOrWhiteSpace(cmd.CursorTheme))
+        {
+            _cursorTheme = CursorThemeResolver.Resolve(_agentName, cmd.CursorTheme);
+            _borderWindow?.SetAgentIdentity(_agentName, _cursorTheme);
         }
 
         if (!string.IsNullOrWhiteSpace(cmd.Language))
@@ -314,8 +457,6 @@ public partial class App : Application
         switch (cmd.Type.ToLowerInvariant())
         {
             case "show":
-                // Model 'show' NEVER clears a user-triggered Emergency Stop or Pause!
-                if (!_userStopped) _modelStopped = false;
                 _lastActivityUtc = DateTime.UtcNow;
                 if (cmd.StayVisible.HasValue) _stayVisible = cmd.StayVisible.Value;
                 if (!string.IsNullOrWhiteSpace(cmd.ActionText))
@@ -330,16 +471,10 @@ public partial class App : Application
                 if (!string.IsNullOrWhiteSpace(cmd.ModeLabel)) _modeLabel = cmd.ModeLabel;
                 if (cmd.BackgroundOnlyLock.HasValue)
                 {
-                    if (!cmd.BackgroundOnlyLock.Value && _userBgOnlyLock)
-                    {
-                        errorCode = "user_lock_active";
-                        message = "Cannot disable user background-only lock via IPC; user must toggle it on the HUD.";
-                    }
-                    else
-                    {
-                        _modelBgOnlyLock = cmd.BackgroundOnlyLock.Value;
-                    }
+                    var (ok, ec, msg) = _broker.TrySetModelBgOnlyLock(cmd.BackgroundOnlyLock.Value);
+                    if (!ok) { errorCode = ec; message = msg; }
                 }
+                _broker.UpdateVisualMetadata(cmd.SessionId, _agentName, _cursorTheme, _hasCustomActionText ? _actionText : null, _modeLabel);
                 ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
                 break;
 
@@ -350,25 +485,9 @@ public partial class App : Application
 
             case "status_update":
                 _lastActivityUtc = DateTime.UtcNow;
-                if (!string.IsNullOrWhiteSpace(cmd.ActionText))
-                {
-                    _actionText = cmd.ActionText;
-                    _hasCustomActionText = true;
-                }
-                if (!string.IsNullOrWhiteSpace(cmd.ModeLabel)) _modeLabel = cmd.ModeLabel;
-                if (cmd.BackgroundOnlyLock.HasValue)
-                {
-                    if (!cmd.BackgroundOnlyLock.Value && _userBgOnlyLock)
-                    {
-                        errorCode = "user_lock_active";
-                        message = "Cannot disable user background-only lock via IPC; user must toggle it on the HUD.";
-                    }
-                    else
-                    {
-                        _modelBgOnlyLock = cmd.BackgroundOnlyLock.Value;
-                    }
-                }
-                if (!_visible && !_userStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                ApplyOptionalActionMeta(cmd, ref errorCode, ref message);
+                _broker.UpdateVisualMetadata(cmd.SessionId, _agentName, _cursorTheme, _hasCustomActionText ? _actionText : null, _modeLabel);
+                if (!_visible && !_broker.EffectiveStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
                 else if (_visible)
                 {
                     if (cmd.MonitorBounds.HasValue)
@@ -388,8 +507,9 @@ public partial class App : Application
             case "cursor_move":
                 _lastActivityUtc = DateTime.UtcNow;
                 ApplyOptionalActionMeta(cmd, ref errorCode, ref message);
-                if (!_visible && !_userStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
-                else if (_visible && (!string.IsNullOrWhiteSpace(cmd.ActionText) || !string.IsNullOrWhiteSpace(cmd.ModeLabel))) RefreshUi();
+                _broker.UpdateVisualMetadata(cmd.SessionId, _agentName, _cursorTheme, _hasCustomActionText ? _actionText : null, _modeLabel);
+                if (!_visible && !_broker.EffectiveStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                else if (_visible && (!string.IsNullOrWhiteSpace(cmd.ActionText) || !string.IsNullOrWhiteSpace(cmd.ModeLabel) || !string.IsNullOrWhiteSpace(cmd.AgentName))) RefreshUi();
                 if (cmd.X.HasValue && cmd.Y.HasValue && _visible)
                     _borderWindow?.MoveVirtualCursor(cmd.X.Value, cmd.Y.Value, cmd.HighlightRect);
                 break;
@@ -397,8 +517,9 @@ public partial class App : Application
             case "click_ripple":
                 _lastActivityUtc = DateTime.UtcNow;
                 ApplyOptionalActionMeta(cmd, ref errorCode, ref message);
-                if (!_visible && !_userStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
-                else if (_visible && (!string.IsNullOrWhiteSpace(cmd.ActionText) || !string.IsNullOrWhiteSpace(cmd.ModeLabel))) RefreshUi();
+                _broker.UpdateVisualMetadata(cmd.SessionId, _agentName, _cursorTheme, _hasCustomActionText ? _actionText : null, _modeLabel);
+                if (!_visible && !_broker.EffectiveStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                else if (_visible && (!string.IsNullOrWhiteSpace(cmd.ActionText) || !string.IsNullOrWhiteSpace(cmd.ModeLabel) || !string.IsNullOrWhiteSpace(cmd.AgentName))) RefreshUi();
                 if (cmd.X.HasValue && cmd.Y.HasValue && _visible)
                 {
                     _borderWindow?.PlayClickRipple(cmd.X.Value, cmd.Y.Value, cmd.Button ?? "left");
@@ -408,37 +529,27 @@ public partial class App : Application
 
             case "highlight":
                 _lastActivityUtc = DateTime.UtcNow;
-                if (!_visible && !_userStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                if (!_visible && !_broker.EffectiveStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
                 if (cmd.HighlightRect.HasValue && _visible) _borderWindow?.ShowHighlight(cmd.HighlightRect.Value);
                 break;
 
             case "pause":
-                _stateEpoch++;
-                _modelPaused = true;
+            case "pause_agent":
+                _broker.TryModelPause(cmd.Type.Equals("pause_agent", StringComparison.OrdinalIgnoreCase) ? cmd.SessionId : null);
                 RefreshUi();
                 break;
 
             case "resume":
-                if (_userStopped || _userPaused)
-                {
-                    // NEVER allow an MCP agent to unlock a user-triggered Emergency Stop or Pause!
-                    errorCode = "user_lock_active";
-                    message = "User pause or emergency stop is active. Only the user can resume via the HUD.";
-                }
-                else
-                {
-                    _stateEpoch++;
-                    _modelPaused = false;
-                    _modelStopped = false;
-                    _lastActivityUtc = DateTime.UtcNow;
-                    RefreshUi();
-                }
+            case "resume_agent":
+            {
+                var (ok, ec, msg) = _broker.TryModelResume(cmd.Type.Equals("resume_agent", StringComparison.OrdinalIgnoreCase) ? cmd.SessionId : null);
+                if (!ok) { errorCode = ec; message = msg; }
+                else { _lastActivityUtc = DateTime.UtcNow; RefreshUi(); }
                 break;
+            }
 
             case "stop":
-                _stateEpoch++;
-                _modelStopped = true;
-                _modelPaused = true;
+                _broker.ModelStop();
                 RefreshUi();
                 break;
 
@@ -446,16 +557,8 @@ public partial class App : Application
                 if (!string.IsNullOrWhiteSpace(cmd.ModeLabel)) _modeLabel = cmd.ModeLabel;
                 if (cmd.BackgroundOnlyLock.HasValue)
                 {
-                    if (!cmd.BackgroundOnlyLock.Value && _userBgOnlyLock)
-                    {
-                        errorCode = "user_lock_active";
-                        message = "Cannot disable user background-only lock via IPC; user must toggle it on the HUD.";
-                    }
-                    else
-                    {
-                        _stateEpoch++;
-                        _modelBgOnlyLock = cmd.BackgroundOnlyLock.Value;
-                    }
+                    var (ok, ec, msg) = _broker.TrySetModelBgOnlyLock(cmd.BackgroundOnlyLock.Value);
+                    if (!ok) { errorCode = ec; message = msg; }
                 }
                 RefreshUi();
                 break;
@@ -477,17 +580,10 @@ public partial class App : Application
         }
         if (!string.IsNullOrWhiteSpace(cmd.ModeLabel))
             _modeLabel = cmd.ModeLabel;
-        if (cmd.BackgroundOnlyLock.HasValue)
+        if (cmd.BackgroundOnlyLock.HasValue && _broker != null)
         {
-            if (!cmd.BackgroundOnlyLock.Value && _userBgOnlyLock)
-            {
-                errorCode = "user_lock_active";
-                message = "Cannot disable user background-only lock via IPC.";
-            }
-            else
-            {
-                _modelBgOnlyLock = cmd.BackgroundOnlyLock.Value;
-            }
+            var (ok, ec, msg) = _broker.TrySetModelBgOnlyLock(cmd.BackgroundOnlyLock.Value);
+            if (!ok) { errorCode = ec; message = msg; }
         }
     }
 
@@ -499,15 +595,13 @@ public partial class App : Application
                ?? new MonitorInfoModel { Bounds = DpiHelper.GetVirtualScreenBounds(), DpiScale = 1.0 });
 
         _visible = true;
-        _borderWindow?.SetAgentName(_agentName);
+        _borderWindow?.SetAgentIdentity(_agentName, _cursorTheme);
         _borderWindow?.Show();
         _borderWindow?.SetMonitor(mon.Bounds, mon.DpiScale);
 
-        var ui = ResolveUiStrings();
-        _pillWindow?.UpdateView(_agentName, EffectiveActionText(ui), _modeLabel, EffectivePaused, EffectiveStopped, EffectiveBgOnlyLock, ui);
+        RefreshUi();
         _pillWindow?.Show();
         _pillWindow?.PositionOnMonitor(mon.Bounds, mon.DpiScale);
-        _borderWindow?.SetPausedVisual(EffectivePaused || EffectiveStopped);
     }
 
     private void HideHud()
@@ -519,9 +613,21 @@ public partial class App : Application
 
     private void RefreshUi()
     {
+        if (_broker == null) return;
         var ui = ResolveUiStrings();
-        _pillWindow?.UpdateView(_agentName, EffectiveActionText(ui), _modeLabel, EffectivePaused, EffectiveStopped, EffectiveBgOnlyLock, ui);
-        _borderWindow?.SetPausedVisual(EffectivePaused || EffectiveStopped);
+        var status = _broker.BuildStatusSnapshot(_visible, _activeLangTag);
+        _borderWindow?.SetAgentIdentity(status.AgentName, status.CursorTheme);
+        _pillWindow?.UpdateView(
+            status.AgentName,
+            status.CursorTheme,
+            EffectiveActionText(ui),
+            _modeLabel,
+            status.Paused,
+            status.Stopped,
+            status.BackgroundOnlyLock,
+            ui,
+            status.Sessions);
+        _borderWindow?.SetPausedVisual(status.Paused || status.Stopped);
     }
 
     private UiStrings ResolveUiStrings()
@@ -539,25 +645,40 @@ public partial class App : Application
         var loc = AppLocaleResolver.Resolve();
         _activeLangTag = loc.Tag;
         var ui = WinPilotStrings.ForLocale(loc.Tag);
-        return new HudStatusResponse
+        if (_broker == null)
         {
-            Ok = true,
-            InstanceId = _instanceId,
-            StateEpoch = _stateEpoch,
-            ErrorCode = errorCode,
-            Message = message,
-            Visible = _visible,
-            Paused = EffectivePaused,
-            Stopped = EffectiveStopped,
-            BackgroundOnlyLock = EffectiveBgOnlyLock,
-            UserPaused = _userPaused,
-            UserStopped = _userStopped,
-            UserBackgroundOnlyLock = _userBgOnlyLock,
-            AgentName = _agentName,
-            ActionText = EffectiveActionText(ui),
-            ModeLabel = _modeLabel,
-            Language = loc.Tag,
-            LanguageSource = loc.Source
-        };
+            return new HudStatusResponse { Ok = false, ErrorCode = "broker_not_ready" };
+        }
+        var snap = _broker.BuildStatusSnapshot(_visible, loc.Tag, loc.Source, errorCode, message);
+        snap.ActionText = EffectiveActionText(ui);
+        snap.ModeLabel = _modeLabel;
+        return snap;
+    }
+
+    private sealed class BrokerLocalVisualSink : IHudBackend
+    {
+        private readonly App _app;
+        public BrokerLocalVisualSink(App app) => _app = app;
+        public string AgentName { get => _app._agentName; set { } }
+        public string CursorTheme { get => _app._cursorTheme; set { } }
+        public string? LanguageOverride { get; set; }
+        public bool Enabled { get; set; } = true;
+        public string? SessionId => null;
+        public string? BrokerInstanceId => _app._broker?.InstanceId;
+        public long LastKnownLeaseEpoch => _app._broker?.LeaseEpoch ?? 0;
+        public long LastKnownUserInputEpoch => _app._broker?.UserInputEpoch ?? 0;
+        public HudStatusResponse? GetStatus() => _app._broker?.BuildStatusSnapshot(_app._visible);
+        public HudStatusResponse? GetGuardStatus() => GetStatus();
+        public HudStatusResponse? Send(HudCommand cmd, int timeoutMs = 300) => GetStatus();
+        public BrokerResponse? AcquireDesktopLease(IntPtr targetHwnd, int targetPid, string? targetProcess, int ttlMs = 3000) => null;
+        public void ReleaseDesktopLease(string? leaseId) { }
+        public BrokerResponse? ExecuteForegroundThroughBroker(BrokerRequest request, int timeoutMs = 10000) => null;
+        public void NotifyAction(string actionText, string modeLabel, RectBox? monitorBounds = null, double? dpiScale = null) { }
+        public void NotifyCursorVisual(string actionText, string modeLabel, int screenX, int screenY, RectBox? highlight = null, RectBox? monitorBounds = null, double? dpiScale = null) { }
+        public void NotifyClickVisual(string actionText, string modeLabel, int screenX, int screenY, string button = "left", RectBox? highlight = null, RectBox? monitorBounds = null, double? dpiScale = null) { }
+        public void AnimateVirtualCursor(int screenX, int screenY, RectBox? highlight = null)
+            => _app.Dispatcher.BeginInvoke(() => _app._borderWindow?.MoveVirtualCursor(screenX, screenY, highlight));
+        public void PlayClickRipple(int screenX, int screenY, string button = "left", RectBox? highlight = null)
+            => _app.Dispatcher.BeginInvoke(() => _app._borderWindow?.PlayClickRipple(screenX, screenY, button));
     }
 }

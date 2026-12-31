@@ -69,8 +69,9 @@
             <DropShadowEffect x:Name="PillGlow" Color="#6366F1" BlurRadius="20" ShadowDepth="4" Opacity="0.55" />
         </Border.Effect>
 
+        <StackPanel Orientation="Vertical">
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-            <!-- Animated Four-Pointed Gemini Star Emblem -->
+            <!-- Animated Four-Pointed Star Emblem -->
             <Grid Width="22" Height="22" Margin="0,0,10,0" VerticalAlignment="Center">
                 <Ellipse x:Name="StarHalo" Width="22" Height="22" Opacity="0.32">
                     <Ellipse.Fill>
@@ -89,7 +90,7 @@
                         <ScaleTransform ScaleX="1" ScaleY="1" />
                     </Path.RenderTransform>
                     <Path.Fill>
-                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                        <LinearGradientBrush x:Name="StarIconBrush" StartPoint="0,0" EndPoint="1,1">
                             <GradientStop Color="#60A5FA" Offset="0.0" />
                             <GradientStop Color="#A78BFA" Offset="0.5" />
                             <GradientStop Color="#F472B6" Offset="1.0" />
@@ -156,6 +157,13 @@
                     Foreground="#FECACA"
                     ToolTip="Immediately stop AI control (Ctrl+Alt+Esc)"
                     Click="StopBtn_Click" />
+        </StackPanel>
+
+        <!-- Multi-Agent Live Strip (auto-visible when >= 2 agents are connected via Broker v2) -->
+        <StackPanel x:Name="AgentSessionsPanel"
+                    Orientation="Horizontal"
+                    Margin="28,6,4,0"
+                    Visibility="Collapsed" />
         </StackPanel>
     </Border>
 </Window>

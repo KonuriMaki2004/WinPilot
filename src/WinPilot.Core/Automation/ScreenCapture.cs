@@ -14,6 +14,8 @@ public sealed class CaptureFrame
     public required byte[] RawBgra { get; init; }
     public int RawWidth { get; init; }
     public int RawHeight { get; init; }
+    public long FrameSequence { get; init; }
+    public long CapturedQpcTicks { get; init; } = System.Diagnostics.Stopwatch.GetTimestamp();
 }
 
 public sealed class ScreenCapture : ICaptureBackend, IDisposable
@@ -26,15 +28,19 @@ public sealed class ScreenCapture : ICaptureBackend, IDisposable
     };
 
     public bool IsWgcSupported => _wgc.IsSupported;
+    public WgcCaptureMetrics GetWgcMetrics() => _wgc.GetMetrics();
+
+    public CaptureFrame CaptureWindow(IntPtr hWnd, string preferredMethod = "auto", string? processName = null)
+        => CaptureWindow(hWnd, new CaptureRequestOptions(preferredMethod, processName));
 
     /// <summary>
     /// Captures a window cleanly even when covered in the background.
-    /// - "auto": uses WGC directly for known 3D/GPU apps; otherwise PrintWindow first, automatically upgrading to WGC if blank, then BitBlt fallback.
-    /// - "wgc": forces Windows.Graphics.Capture first (ideal for DirectX/OpenGL/Unity/3D views).
+    /// - "auto": uses pooled WGC directly for known 3D/GPU apps; otherwise PrintWindow first, automatically upgrading to WGC if blank, then BitBlt fallback.
+    /// - "wgc": forces Windows.Graphics.Capture session pool first (with freshness control: latest|fresh|after_action).
     /// - "printwindow": forces PrintWindow first.
     /// - "bitblt": forces screen-region BitBlt.
     /// </summary>
-    public CaptureFrame CaptureWindow(IntPtr hWnd, string preferredMethod = "auto", string? processName = null)
+    public CaptureFrame CaptureWindow(IntPtr hWnd, CaptureRequestOptions options)
     {
         DpiHelper.EnsurePerMonitorDpiAwareness();
         var winRect = Win32.GetAccurateWindowRect(hWnd);
@@ -43,18 +49,23 @@ public sealed class ScreenCapture : ICaptureBackend, IDisposable
             throw new InvalidOperationException("Target window has empty bounds (it may be minimized).");
         }
 
-        string mode = (preferredMethod ?? "auto").ToLowerInvariant();
+        string mode = (options.PreferredMethod ?? "auto").ToLowerInvariant();
         if (mode == "bitblt")
         {
             return CaptureRegion(new RectBox(winRect.Left, winRect.Top, winRect.Width, winRect.Height));
         }
 
         bool preferWgcFirst = mode == "wgc"
-            || (mode == "auto" && !string.IsNullOrEmpty(processName) && GpuPreferredProcesses.Contains(processName));
+            || (mode == "auto" && !string.IsNullOrEmpty(options.ProcessName) && GpuPreferredProcesses.Contains(options.ProcessName));
 
         if (preferWgcFirst)
         {
-            var wgcFrame = _wgc.TryCaptureWindow(hWnd);
+            var wgcFrame = _wgc.TryCaptureWindow(
+                hWnd,
+                timeoutMs: Math.Max(900, options.FreshnessTimeoutMs),
+                freshness: options.Freshness,
+                afterQpcTicks: options.AfterQpcTicks,
+                afterFrameSequence: options.AfterFrameSequence);
             if (wgcFrame != null && !IsFrameBlank(wgcFrame.RawBgra, wgcFrame.RawWidth, wgcFrame.RawHeight))
                 return wgcFrame;
 
@@ -66,8 +77,13 @@ public sealed class ScreenCapture : ICaptureBackend, IDisposable
             var pwFrame = TryCapturePrintWindowFrame(hWnd, winRect);
             if (pwFrame != null) return pwFrame;
 
-            // PrintWindow returned blank (common on DirectX/OpenGL/Vulkan viewports) -> auto-upgrade to WGC!
-            var wgcFallback = _wgc.TryCaptureWindow(hWnd);
+            // PrintWindow returned blank (common on DirectX/OpenGL/Vulkan viewports) -> auto-upgrade to pooled WGC!
+            var wgcFallback = _wgc.TryCaptureWindow(
+                hWnd,
+                timeoutMs: Math.Max(900, options.FreshnessTimeoutMs),
+                freshness: options.Freshness,
+                afterQpcTicks: options.AfterQpcTicks,
+                afterFrameSequence: options.AfterFrameSequence);
             if (wgcFallback != null && !IsFrameBlank(wgcFallback.RawBgra, wgcFallback.RawWidth, wgcFallback.RawHeight))
                 return wgcFallback;
         }

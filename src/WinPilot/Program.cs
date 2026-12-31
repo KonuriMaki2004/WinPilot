@@ -41,6 +41,8 @@ internal static class Program
         var session = new PilotSession();
         if (opts.TryGetValue("agent-name", out var agentName) && !string.IsNullOrWhiteSpace(agentName))
             session.Hud.AgentName = agentName;
+        if (opts.TryGetValue("cursor-theme", out var cursorTheme) && !string.IsNullOrWhiteSpace(cursorTheme))
+            session.Hud.CursorTheme = cursorTheme;
         if (opts.TryGetValue("lang", out var langOpt) && !string.IsNullOrWhiteSpace(langOpt))
         {
             AppLocaleResolver.OverrideLanguage = langOpt;
@@ -100,6 +102,7 @@ internal static class Program
                         CropY = IntOpt(opts, "crop-y"),
                         CropWidth = IntOpt(opts, "crop-w"),
                         CropHeight = IntOpt(opts, "crop-h"),
+                        Freshness = Opt(opts, "freshness") ?? "latest",
                         SaveToPath = Opt(opts, "out") ?? Path.Combine(Path.GetTempPath(), "winpilot_latest.jpg")
                     };
 
@@ -138,7 +141,10 @@ internal static class Program
                         pressEnter: opts.ContainsKey("enter"),
                         window: Opt(opts, "window"),
                         mode: Opt(opts, "mode"),
-                        snapshotId: Opt(opts, "snapshot-id"));
+                        snapshotId: Opt(opts, "snapshot-id"),
+                        textMode: Opt(opts, "text-mode"),
+                        newlinePolicy: Opt(opts, "newline-policy"),
+                        allowSubmit: opts.ContainsKey("allow-submit"));
                     PrintJson(res);
                     return res.Success ? 0 : 1;
                 }
@@ -215,12 +221,23 @@ internal static class Program
                         SaveToPath = Opt(opts, "out") ?? Path.Combine(Path.GetTempPath(), "winpilot_latest.jpg")
                     };
 
+                    var focusPolicy = opts.ContainsKey("focus-scope") || opts.ContainsKey("focus-restore")
+                        ? new FocusPolicy
+                        {
+                            Scope = Opt(opts, "focus-scope") ?? "step",
+                            Restore = Opt(opts, "focus-restore") ?? "if_safe",
+                            MaxLeaseMs = IntOpt(opts, "max-lease-ms") ?? 3000,
+                            AbortOnUserInput = !opts.ContainsKey("no-abort-on-user")
+                        }
+                        : null;
+
                     var batch = await session.ExecuteBatchAsync(
                         steps,
                         window: Opt(opts, "window"),
                         mode: Opt(opts, "mode"),
                         snapshotAfter: !opts.ContainsKey("no-snapshot"),
-                        finalSnapshotOptions: finalOpts);
+                        finalSnapshotOptions: finalOpts,
+                        focusPolicy: focusPolicy);
                     session.SaveCliCache();
                     PrintJson(batch);
                     return batch.Success ? 0 : 1;
@@ -278,7 +295,7 @@ internal static class Program
                 string? exe = HudClient.ResolveHudExecutable();
                 if (exe != null && session.Hud.GetStatus() == null)
                 {
-                    string launchArgs = $"--agent-name \"{session.Hud.AgentName}\" --stay";
+                    string launchArgs = $"--agent-name \"{session.Hud.AgentName}\" --cursor-theme \"{session.Hud.CursorTheme}\" --stay";
                     if (!string.IsNullOrWhiteSpace(explicitLang)) launchArgs += $" --lang \"{explicitLang}\"";
                     Win32.StartDetachedProcess(exe, launchArgs, Path.GetDirectoryName(exe));
                     await Task.Delay(600);
@@ -288,6 +305,7 @@ internal static class Program
             {
                 Type = "show",
                 AgentName = session.Hud.AgentName,
+                CursorTheme = session.Hud.CursorTheme,
                 ActionText = Opt(opts, "text"),
                 ModeLabel = session.DefaultMode,
                 BackgroundOnlyLock = opts.ContainsKey("background-only") ? true : null,
@@ -305,6 +323,7 @@ internal static class Program
             {
                 Type = "show",
                 AgentName = session.Hud.AgentName,
+                CursorTheme = session.Hud.CursorTheme,
                 ActionText = ui.DemoIntro,
                 ModeLabel = "background",
                 Language = explicitLang,
@@ -346,6 +365,7 @@ internal static class Program
         {
             Type = ipcType,
             AgentName = session.Hud.AgentName,
+            CursorTheme = session.Hud.CursorTheme,
             ActionText = Opt(opts, "text"),
             ModeLabel = Opt(opts, "mode"),
             BackgroundOnlyLock = opts.ContainsKey("background-only") ? true : null,
@@ -386,7 +406,7 @@ internal static class Program
             WinPilot — Native Windows Computer Use Engine (MCP + CLI + Glass HUD)
 
             Usage:
-              winpilot mcp [--agent-name Gemini] [--mode auto|background|foreground] [--lang <tag|auto>] [--no-hud]
+              winpilot mcp [--agent-name Gemini] [--cursor-theme gemini|dragon] [--mode auto|background|foreground] [--lang <tag|auto>] [--no-hud]
               winpilot monitors
               winpilot windows [--filter <text>] [--visible-only]
               winpilot snapshot [--window <sel>] [--full-screen] [--ocr auto|always|never]

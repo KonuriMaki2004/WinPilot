@@ -2,6 +2,7 @@ using System.Windows.Automation;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using WinPilot.Core.Automation;
+using WinPilot.Core.Broker;
 using WinPilot.Core.Ipc;
 using WinPilot.Core.Models;
 
@@ -147,34 +148,34 @@ internal static class OfflineRoutingTests
         public readonly List<string> Calls = new();
         public Action<IntPtr, string>? OnAction;
 
-        public ActionResult Click(IntPtr targetHwnd, int screenX, int screenY, string button = "left", AutomationElement? uiaElement = null, RectBox? highlightRect = null, string mode = "auto", bool backgroundOnlyLock = false, string? label = null)
+        public ActionResult Click(IntPtr targetHwnd, int screenX, int screenY, string button = "left", AutomationElement? uiaElement = null, RectBox? highlightRect = null, string mode = "auto", bool backgroundOnlyLock = false, string? label = null, ForegroundExecutionContext? fgCtx = null)
         {
             Calls.Add($"click:{WindowManager.FormatHwnd(targetHwnd)}:{screenX},{screenY}:{button}");
             OnAction?.Invoke(targetHwnd, "click");
             return new ActionResult { Success = true, Action = "click", Delivery = "mock", TargetHwndHex = WindowManager.FormatHwnd(targetHwnd) };
         }
 
-        public ActionResult TypeText(IntPtr targetHwnd, string text, AutomationElement? uiaElement = null, RectBox? targetRect = null, bool clearFirst = false, bool pressEnter = false, string mode = "auto", bool backgroundOnlyLock = false)
+        public ActionResult TypeText(IntPtr targetHwnd, string text, AutomationElement? uiaElement = null, RectBox? targetRect = null, bool clearFirst = false, bool pressEnter = false, string mode = "auto", bool backgroundOnlyLock = false, TypeInputOptions? typeOptions = null)
         {
             Calls.Add($"type:{WindowManager.FormatHwnd(targetHwnd)}:{text}");
             OnAction?.Invoke(targetHwnd, "type");
             return new ActionResult { Success = true, Action = "type", Delivery = "mock", TargetHwndHex = WindowManager.FormatHwnd(targetHwnd) };
         }
 
-        public ActionResult Hotkey(IntPtr targetHwnd, string keys, string mode = "auto", bool backgroundOnlyLock = false, bool allowSystemShortcut = false)
+        public ActionResult Hotkey(IntPtr targetHwnd, string keys, string mode = "auto", bool backgroundOnlyLock = false, bool allowSystemShortcut = false, ForegroundExecutionContext? fgCtx = null)
         {
             Calls.Add($"hotkey:{WindowManager.FormatHwnd(targetHwnd)}:{keys}");
             OnAction?.Invoke(targetHwnd, "hotkey");
             return new ActionResult { Success = true, Action = "hotkey", Delivery = "mock", TargetHwndHex = WindowManager.FormatHwnd(targetHwnd) };
         }
 
-        public ActionResult Scroll(IntPtr targetHwnd, int screenX, int screenY, string direction = "down", int amount = 3, AutomationElement? uiaElement = null, string mode = "auto", bool backgroundOnlyLock = false)
+        public ActionResult Scroll(IntPtr targetHwnd, int screenX, int screenY, string direction = "down", int amount = 3, AutomationElement? uiaElement = null, string mode = "auto", bool backgroundOnlyLock = false, ForegroundExecutionContext? fgCtx = null)
         {
             Calls.Add($"scroll:{WindowManager.FormatHwnd(targetHwnd)}:{direction}");
             return new ActionResult { Success = true, Action = "scroll", Delivery = "mock", TargetHwndHex = WindowManager.FormatHwnd(targetHwnd) };
         }
 
-        public ActionResult Drag(IntPtr targetHwnd, int fromX, int fromY, int toX, int toY, string mode = "auto", bool backgroundOnlyLock = false)
+        public ActionResult Drag(IntPtr targetHwnd, int fromX, int fromY, int toX, int toY, string mode = "auto", bool backgroundOnlyLock = false, ForegroundExecutionContext? fgCtx = null)
         {
             Calls.Add($"drag:{WindowManager.FormatHwnd(targetHwnd)}");
             return new ActionResult { Success = true, Action = "drag", Delivery = "mock", TargetHwndHex = WindowManager.FormatHwnd(targetHwnd) };
@@ -184,8 +185,13 @@ internal static class OfflineRoutingTests
     private sealed class FakeHudBackend : IHudBackend
     {
         public string AgentName { get; set; } = "Gemini";
+        public string CursorTheme { get; set; } = "gemini";
         public string? LanguageOverride { get; set; }
         public bool Enabled { get; set; } = true;
+        public string? SessionId => "sess_mock";
+        public string? BrokerInstanceId => "hud_inst_1";
+        public long LastKnownLeaseEpoch => 1;
+        public long LastKnownUserInputEpoch => 1;
         public Func<HudStatusResponse?> GuardProvider { get; set; } = () => new HudStatusResponse
         {
             Ok = true,
@@ -196,6 +202,9 @@ internal static class OfflineRoutingTests
         public HudStatusResponse? GetStatus() => GuardProvider();
         public HudStatusResponse? GetGuardStatus() => GuardProvider();
         public HudStatusResponse? Send(HudCommand cmd, int timeoutMs = 300) => GuardProvider();
+        public BrokerResponse? AcquireDesktopLease(IntPtr targetHwnd, int targetPid, string? targetProcess, int ttlMs = 3000) => null;
+        public void ReleaseDesktopLease(string? leaseId) { }
+        public BrokerResponse? ExecuteForegroundThroughBroker(BrokerRequest request, int timeoutMs = 10000) => null;
         public void NotifyAction(string actionText, string modeLabel, RectBox? monitorBounds = null, double? dpiScale = null) { }
         public void NotifyCursorVisual(string actionText, string modeLabel, int screenX, int screenY, RectBox? highlight = null, RectBox? monitorBounds = null, double? dpiScale = null) { }
         public void NotifyClickVisual(string actionText, string modeLabel, int screenX, int screenY, string button = "left", RectBox? highlight = null, RectBox? monitorBounds = null, double? dpiScale = null) { }

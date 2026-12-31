@@ -5,6 +5,7 @@ using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
 using WinPilot.Core.Automation;
+using WinPilot.Core.Broker;
 using WinPilot.Core.Localization;
 using WinPilot.Core.Models;
 
@@ -16,7 +17,7 @@ public static class HudIpcConstants
     public const string MutexName = @"Global\WinPilot.Hud.SingleInstance.v1";
 }
 
-public sealed class HudClient : IHudBackend
+public sealed class HudClient : IHudBackend, IDisposable
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -26,13 +27,48 @@ public sealed class HudClient : IHudBackend
 
     private readonly ConcurrentQueue<HudCommand> _asyncQueue = new();
     private readonly SemaphoreSlim _asyncSignal = new(0);
+    private readonly BrokerClient _broker = new();
     private volatile bool _workerStarted;
     private volatile bool _hudKnownAlive;
     private bool _launchAttempted;
 
-    public string AgentName { get; set; } = Environment.GetEnvironmentVariable("WINPILOT_AGENT_NAME") ?? "Gemini";
+    private string _agentName = Environment.GetEnvironmentVariable("WINPILOT_AGENT_NAME") ?? "Gemini";
+    private string _cursorTheme = CursorThemeResolver.Resolve(
+        Environment.GetEnvironmentVariable("WINPILOT_AGENT_NAME"),
+        Environment.GetEnvironmentVariable("WINPILOT_CURSOR_THEME"));
+
+    public string AgentName
+    {
+        get => _agentName;
+        set
+        {
+            _agentName = string.IsNullOrWhiteSpace(value) ? "Gemini" : value.Trim();
+            _broker.AgentName = _agentName;
+            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("WINPILOT_CURSOR_THEME")))
+            {
+                _cursorTheme = CursorThemeResolver.Resolve(_agentName, null);
+                _broker.CursorTheme = _cursorTheme;
+            }
+        }
+    }
+
+    public string CursorTheme
+    {
+        get => _cursorTheme;
+        set
+        {
+            _cursorTheme = CursorThemeResolver.Resolve(_agentName, value);
+            _broker.CursorTheme = _cursorTheme;
+        }
+    }
+
     public string? LanguageOverride { get; set; }
     public bool Enabled { get; set; } = !string.Equals(Environment.GetEnvironmentVariable("WINPILOT_NO_HUD"), "1", StringComparison.OrdinalIgnoreCase);
+
+    public string? SessionId => _broker.SessionId;
+    public string? BrokerInstanceId => _broker.BrokerInstanceId;
+    public long LastKnownLeaseEpoch => _broker.LastKnownLeaseEpoch;
+    public long LastKnownUserInputEpoch => _broker.LastKnownUserInputEpoch;
 
     public bool EnsureHudRunning()
     {
@@ -40,6 +76,7 @@ public sealed class HudClient : IHudBackend
         if (TrySend(new HudCommand { Type = "get_status" }, 90) != null)
         {
             _hudKnownAlive = true;
+            _broker.TryEnsureConnected(180);
             return true;
         }
 
@@ -54,7 +91,7 @@ public sealed class HudClient : IHudBackend
             // CRITICAL: Launch via Win32 CreateProcessW(bInheritHandles=false, DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB)
             // so WinPilot.Hud.exe NEVER inherits stdin/stdout/stderr pipes from CLI or MCP hosts!
             string workDir = Path.GetDirectoryName(hudExe) ?? AppContext.BaseDirectory;
-            string launchArgs = $"--agent-name \"{AgentName}\"";
+            string launchArgs = $"--agent-name \"{AgentName}\" --cursor-theme \"{CursorTheme}\"";
             string? langArg = LanguageOverride ?? AppLocaleResolver.OverrideLanguage;
             if (!string.IsNullOrWhiteSpace(langArg))
             {
@@ -69,6 +106,7 @@ public sealed class HudClient : IHudBackend
                 if (TrySend(new HudCommand { Type = "get_status" }, 150) != null)
                 {
                     _hudKnownAlive = true;
+                    _broker.TryEnsureConnected(250);
                     return true;
                 }
             }
@@ -78,6 +116,44 @@ public sealed class HudClient : IHudBackend
             // HUD launch failure will be caught fail-closed by GetGuardStatus()
         }
         return false;
+    }
+
+    public BrokerResponse? AcquireDesktopLease(IntPtr targetHwnd, int targetPid, string? targetProcess, int ttlMs = BrokerIpcConstants.HardMaxDesktopLeaseMs)
+    {
+        if (!Enabled)
+        {
+            // Even in --no-hud mode, if a live Broker/HUD is running, coordinate with it!
+            if (_broker.TryEnsureConnected(60))
+                return _broker.AcquireLease(targetHwnd, targetPid, targetProcess, ttlMs);
+            return null;
+        }
+
+        if (!_broker.IsConnected && !EnsureHudRunning())
+            return null;
+
+        return _broker.AcquireLease(targetHwnd, targetPid, targetProcess, ttlMs);
+    }
+
+    public void ReleaseDesktopLease(string? leaseId)
+    {
+        if (_broker.IsConnected)
+            _broker.ReleaseLease(leaseId);
+    }
+
+    public BrokerResponse? ExecuteForegroundThroughBroker(BrokerRequest request, int timeoutMs = 10000)
+    {
+        if (!Enabled && !_broker.IsConnected)
+            return null;
+
+        if (!_broker.IsConnected && (!Enabled || !EnsureHudRunning()))
+            return null;
+
+        return _broker.ExecuteForegroundInput(request, timeoutMs);
+    }
+
+    public void Dispose()
+    {
+        _broker.Dispose();
     }
 
     public HudStatusResponse? GetStatus()
@@ -135,6 +211,7 @@ public sealed class HudClient : IHudBackend
         if (resp != null)
         {
             _hudKnownAlive = true;
+            if (!_broker.IsConnected) _broker.TryEnsureConnected(80);
             return resp;
         }
 
@@ -156,6 +233,8 @@ public sealed class HudClient : IHudBackend
     {
         if (!Enabled) return null;
         if (string.IsNullOrEmpty(cmd.AgentName)) cmd.AgentName = AgentName;
+        if (string.IsNullOrEmpty(cmd.CursorTheme)) cmd.CursorTheme = CursorTheme;
+        if (string.IsNullOrEmpty(cmd.SessionId)) cmd.SessionId = SessionId;
         if (string.IsNullOrEmpty(cmd.Language) && !string.IsNullOrWhiteSpace(LanguageOverride))
             cmd.Language = LanguageOverride;
 
@@ -170,6 +249,7 @@ public sealed class HudClient : IHudBackend
         {
             if (EnsureHudRunning())
             {
+                if (string.IsNullOrEmpty(cmd.SessionId)) cmd.SessionId = SessionId;
                 resp = TrySend(cmd, timeoutMs);
             }
         }
@@ -184,6 +264,8 @@ public sealed class HudClient : IHudBackend
     {
         if (!Enabled) return;
         if (string.IsNullOrEmpty(cmd.AgentName)) cmd.AgentName = AgentName;
+        if (string.IsNullOrEmpty(cmd.CursorTheme)) cmd.CursorTheme = CursorTheme;
+        if (string.IsNullOrEmpty(cmd.SessionId)) cmd.SessionId = SessionId;
         if (string.IsNullOrEmpty(cmd.Language) && !string.IsNullOrWhiteSpace(LanguageOverride))
             cmd.Language = LanguageOverride;
 

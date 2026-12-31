@@ -95,6 +95,11 @@ public sealed class SnapshotOptions
     public int? CropY { get; set; }
     public int? CropWidth { get; set; }
     public int? CropHeight { get; set; }
+    // Frame freshness control for WGC CaptureSessionPool: "latest" | "fresh" | "after_action"
+    public string Freshness { get; set; } = "latest";
+    public long? AfterQpcTicks { get; set; }
+    public long? AfterFrameSequence { get; set; }
+    public int FreshnessTimeoutMs { get; set; } = 350;
 }
 
 public sealed class SnapshotResult
@@ -121,6 +126,8 @@ public sealed class SnapshotResult
     public string? OcrNote { get; set; }
     public List<UiElementInfo> Elements { get; set; } = new();
     public string ElementsSummary { get; set; } = string.Empty;
+    public long FrameSequence { get; set; }
+    public long FrameCapturedQpcTicks { get; set; }
     public long ElapsedMs { get; set; }
 }
 
@@ -149,12 +156,23 @@ public sealed class ActionResult
     public string Message { get; set; } = string.Empty;
     public string? ErrorCode { get; set; }
     public string? SuspectedCause { get; set; }
+    public bool? Retryable { get; set; }
+    public bool? FocusRestored { get; set; }
+    public bool? CursorRestored { get; set; }
     public string? TargetHwndHex { get; set; }
     public int? TargetScreenX { get; set; }
     public int? TargetScreenY { get; set; }
     public RectBox? HighlightRectScreen { get; set; }
     public VerificationResult? Verification { get; set; }
     public long ElapsedMs { get; set; }
+}
+
+public sealed class FocusPolicy
+{
+    public string Scope { get; set; } = "step"; // "step" | "batch"
+    public string Restore { get; set; } = "if_safe"; // "if_safe" | "never"
+    public int MaxLeaseMs { get; set; } = 3000;
+    public bool AbortOnUserInput { get; set; } = true;
 }
 
 public sealed class BatchStep
@@ -170,6 +188,9 @@ public sealed class BatchStep
     public string? Text { get; set; }
     public bool ClearFirst { get; set; }
     public bool PressEnter { get; set; }
+    public string? TextMode { get; set; } // "insert" | "replace" | "append"
+    public string? NewlinePolicy { get; set; } // "preserve" | "shift_enter" | "enter" | "reject"
+    public bool AllowSubmit { get; set; }
     public string? Keys { get; set; } // e.g. "Ctrl+S", "Enter"
     public string? Direction { get; set; } // up, down, left, right
     public int Amount { get; set; } = 3;
@@ -188,16 +209,47 @@ public sealed class BatchResult
     public int TotalSteps { get; set; }
     public string? ErrorCode { get; set; }
     public string? Message { get; set; }
+    public bool? Retryable { get; set; }
+    public bool? FocusRestored { get; set; }
+    public bool? CursorRestored { get; set; }
     public string? BoundWindowHwndHex { get; set; }
+    public long LeaseEpoch { get; set; }
     public List<ActionResult> StepResults { get; set; } = new();
     public SnapshotResult? FinalSnapshot { get; set; }
     public long ElapsedMs { get; set; }
 }
 
+public sealed class AgentSessionSummary
+{
+    public string SessionId { get; set; } = string.Empty;
+    public string AgentName { get; set; } = "Gemini";
+    public string CursorTheme { get; set; } = "gemini"; // "gemini" | "dragon"
+    public int ClientPid { get; set; }
+    public bool Paused { get; set; }
+    public bool UserPaused { get; set; }
+    public bool HoldsLease { get; set; }
+    public string ActionText { get; set; } = string.Empty;
+    public DateTime LastSeenUtc { get; set; }
+}
+
+public sealed class DesktopLeaseSummary
+{
+    public string LeaseId { get; set; } = string.Empty;
+    public string SessionId { get; set; } = string.Empty;
+    public string AgentName { get; set; } = string.Empty;
+    public long LeaseEpoch { get; set; }
+    public long AcquiredUserInputEpoch { get; set; }
+    public string? TargetHwndHex { get; set; }
+    public DateTime ExpiresUtc { get; set; }
+    public DateTime HardDeadlineUtc { get; set; }
+}
+
 public sealed class HudCommand
 {
-    public string Type { get; set; } = string.Empty; // show, hide, status_update, cursor_move, click_ripple, highlight, pause, resume, stop, set_agent, set_mode, set_language, get_status, shutdown
+    public string Type { get; set; } = string.Empty; // show, hide, status_update, cursor_move, click_ripple, highlight, pause, resume, stop, set_agent, set_mode, set_language, get_status, shutdown, pause_agent, resume_agent
+    public string? SessionId { get; set; }
     public string? AgentName { get; set; }
+    public string? CursorTheme { get; set; } // "gemini" | "dragon"
     public string? ActionText { get; set; }
     public string? ModeLabel { get; set; } // "background" | "auto" | "foreground"
     public int? X { get; set; }
@@ -217,6 +269,9 @@ public sealed class HudStatusResponse
     public bool Ok { get; set; } = false;
     public string? InstanceId { get; set; }
     public long StateEpoch { get; set; }
+    public long LeaseEpoch { get; set; }
+    public long UserInputEpoch { get; set; }
+    public long InputTag { get; set; }
     public string? ErrorCode { get; set; }
     public string? Message { get; set; }
     public bool Visible { get; set; }
@@ -227,8 +282,11 @@ public sealed class HudStatusResponse
     public bool UserStopped { get; set; }
     public bool UserBackgroundOnlyLock { get; set; }
     public string AgentName { get; set; } = "Gemini";
+    public string CursorTheme { get; set; } = "gemini";
     public string ActionText { get; set; } = string.Empty;
     public string ModeLabel { get; set; } = "auto";
     public string Language { get; set; } = "en";
     public string? LanguageSource { get; set; }
+    public DesktopLeaseSummary? ActiveLease { get; set; }
+    public List<AgentSessionSummary>? Sessions { get; set; }
 }

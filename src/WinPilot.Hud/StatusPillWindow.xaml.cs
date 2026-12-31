@@ -1,8 +1,11 @@
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Shapes;
+using WinPilot.Core.Broker;
 using WinPilot.Core.Localization;
 using WinPilot.Core.Models;
 using WinPilot.Core.Native;
@@ -20,6 +23,7 @@ public partial class StatusPillWindow : Window
     public event Action? PauseToggled;
     public event Action? StopRequested;
     public event Action? BackgroundLockToggled;
+    public event Action<string>? AgentPauseToggled;
 
     public StatusPillWindow()
     {
@@ -27,7 +31,7 @@ public partial class StatusPillWindow : Window
         SourceInitialized += OnSourceInitialized;
         Closed += OnWindowClosed;
         StartStarPulse();
-        UpdateView("Gemini", "", "auto", false, false, false, WinPilotStrings.Current);
+        UpdateView("Gemini", "gemini", "", "auto", false, false, false, WinPilotStrings.Current, null);
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -102,17 +106,36 @@ public partial class StatusPillWindow : Window
 
     public void UpdateView(
         string agentName,
+        string? cursorTheme,
         string actionText,
         string modeLabel,
         bool paused,
         bool stopped,
         bool bgOnlyLock,
-        UiStrings? ui = null)
+        UiStrings? ui = null,
+        IReadOnlyList<AgentSessionSummary>? sessions = null)
     {
         var s = ui ?? WinPilotStrings.Current;
         string agent = string.IsNullOrWhiteSpace(agentName) ? "Gemini" : agentName;
+        string theme = CursorThemeResolver.Resolve(agent, cursorTheme);
+        bool isDragon = theme == "dragon";
 
         PillRoot.FlowDirection = s.IsRtl ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
+
+        // Apply emblem & rim accent matching active agent theme
+        StarIcon.Fill = isDragon
+            ? new LinearGradientBrush(new GradientStopCollection
+            {
+                new(Color.FromRgb(255, 255, 255), 0.0),
+                new(Color.FromRgb(141, 222, 255), 0.55),
+                new(Color.FromRgb(198, 178, 255), 1.0)
+            }, new Point(0, 0), new Point(1, 1))
+            : new LinearGradientBrush(new GradientStopCollection
+            {
+                new(Color.FromRgb(96, 165, 250), 0.0),
+                new(Color.FromRgb(167, 139, 250), 0.5),
+                new(Color.FromRgb(244, 114, 182), 1.0)
+            }, new Point(0, 0), new Point(1, 1));
 
         if (stopped)
         {
@@ -149,7 +172,7 @@ public partial class StatusPillWindow : Window
             ModeBadge.Background = new SolidColorBrush(isBg ? Color.FromArgb(42, 16, 185, 129) : Color.FromArgb(42, 56, 189, 248));
             ModeBadge.BorderBrush = new SolidColorBrush(isBg ? Color.FromArgb(110, 52, 211, 153) : Color.FromArgb(100, 56, 189, 248));
             ModeBadgeText.Foreground = new SolidColorBrush(isBg ? Color.FromRgb(110, 231, 183) : Color.FromRgb(125, 211, 252));
-            PillGlow.Color = Color.FromRgb(99, 102, 241);
+            PillGlow.Color = isDragon ? Color.FromRgb(141, 222, 255) : Color.FromRgb(99, 102, 241);
             PauseBtn.Content = s.BtnPause;
         }
 
@@ -164,9 +187,79 @@ public partial class StatusPillWindow : Window
         StopBtn.Content = s.BtnStop;
         StopBtn.ToolTip = s.TooltipStop;
 
+        UpdateMultiAgentStrip(sessions, s);
+
         if (IsVisible && !_userDragged && _lastMonitorBounds.HasValue)
         {
             PositionOnMonitor(_lastMonitorBounds.Value, _lastDpiScale);
+        }
+    }
+
+    private void UpdateMultiAgentStrip(IReadOnlyList<AgentSessionSummary>? sessions, UiStrings ui)
+    {
+        AgentSessionsPanel.Children.Clear();
+        if (sessions == null || sessions.Count < 2)
+        {
+            AgentSessionsPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        AgentSessionsPanel.Visibility = Visibility.Visible;
+        foreach (var sess in sessions.Take(4))
+        {
+            bool dragon = sess.CursorTheme == "dragon";
+            Color accent = sess.Paused
+                ? Color.FromRgb(251, 191, 36)
+                : (dragon ? Color.FromRgb(141, 222, 255) : Color.FromRgb(167, 139, 250));
+
+            var chipPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            chipPanel.Children.Add(new Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                Margin = new Thickness(0, 0, 5, 0),
+                Fill = new SolidColorBrush(accent)
+            });
+
+            string suffix = sess.HoldsLease ? " ●" : (sess.Paused ? $" ({ui.BadgePaused})" : "");
+            chipPanel.Children.Add(new TextBlock
+            {
+                Text = $"{sess.AgentName}{suffix}",
+                Foreground = new SolidColorBrush(Color.FromRgb(226, 232, 240)),
+                FontSize = 10,
+                FontWeight = sess.HoldsLease ? FontWeights.SemiBold : FontWeights.Normal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 6, 0)
+            });
+
+            string sid = sess.SessionId;
+            var toggleBtn = new Button
+            {
+                Content = sess.Paused ? ui.BtnResume : ui.BtnPause,
+                FontSize = 9.5,
+                Padding = new Thickness(5, 1, 5, 1),
+                Foreground = new SolidColorBrush(Color.FromRgb(226, 232, 240)),
+                Background = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(65, 255, 255, 255)),
+                BorderThickness = new Thickness(0.8),
+                Cursor = Cursors.Hand,
+                Focusable = false
+            };
+            toggleBtn.Click += (_, _) => AgentPauseToggled?.Invoke(sid);
+            chipPanel.Children.Add(toggleBtn);
+
+            var chipBorder = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(7, 2, 5, 2),
+                Margin = new Thickness(0, 0, 6, 0),
+                Background = new SolidColorBrush(sess.HoldsLease ? Color.FromArgb(55, accent.R, accent.G, accent.B) : Color.FromArgb(26, 255, 255, 255)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(sess.HoldsLease ? (byte)150 : (byte)65, accent.R, accent.G, accent.B)),
+                BorderThickness = new Thickness(1),
+                Child = chipPanel
+            };
+
+            AgentSessionsPanel.Children.Add(chipBorder);
         }
     }
 

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
+using WinPilot.Core.Broker;
 using WinPilot.Core.Localization;
 using WinPilot.Core.Models;
 using WinPilot.Core.Native;
@@ -9,15 +10,22 @@ using WinPilot.Core.Native;
 namespace WinPilot.Core.Automation;
 
 /// <summary>
-/// Dual-cursor independent Windows input engine:
-/// - Tier 1 (Background Independent): UIA Patterns + Child-HWND PostMessage without moving user's physical cursor or stealing focus.
-/// - Tier 2 (Atomic Micro-Takeover): Verifies focus, checks SendInput counts (cleaning up modifiers on partial injection),
-///   preserves non-text clipboard contents, and restores physical cursor immediately.
+/// Dual-cursor independent Windows input engine (v0.3.0):
+/// - Tier 1 (Background Independent): UIA Patterns (with staged ValuePattern readback verification &
+///   capability cache) + Child-HWND PostMessage without moving user's physical cursor or stealing focus.
+/// - Tier 2 (Atomic Micro-Takeover): Delegates to authoritative WinPilotBroker when connected (ensuring
+///   serialized multi-agent execution, lease-epoch checks, and single hook ownership), enforces exact
+///   owner-chain focus verification (A06), tags all SendInput events with Broker InputTag, checks
+///   UserInputEpoch between move->down and every Unicode chunk (A04/A05), protects chat drafts from
+///   accidental Enter submits via Shift+Enter (A03), and restores cursor via tagged SendInput ONLY when
+///   user has not intervened.
 /// </summary>
 public sealed class InputEngine : IInputBackend
 {
     private readonly IWindowBackend _windows;
     private readonly IHudBackend _hud;
+    private readonly IInputOwnershipSource? _ownership;
+    private readonly bool _isBrokerExecutor;
 
     private static readonly HashSet<string> BlockedSystemShortcuts = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -27,14 +35,23 @@ public sealed class InputEngine : IInputBackend
     private static readonly HashSet<string> NeedsForegroundForRawClicks = new(StringComparer.OrdinalIgnoreCase)
     {
         "chrome", "msedge", "firefox", "brave", "opera", "code", "electron", "wechat", "weixin", "qq",
-        "discord", "slack", "feishu", "lark", "dingtalk", "lceda-pro", "cursor", "obsidian", "notion"
+        "discord", "slack", "feishu", "lark", "dingtalk", "lceda-pro", "cursor", "obsidian", "notion",
+        "chatgpt", "codex", "antigravity"
     };
 
-    public InputEngine(IWindowBackend windows, IHudBackend hud)
+    public InputEngine(
+        IWindowBackend windows,
+        IHudBackend hud,
+        IInputOwnershipSource? ownership = null,
+        bool isBrokerExecutor = false)
     {
         _windows = windows;
         _hud = hud;
+        _ownership = ownership;
+        _isBrokerExecutor = isBrokerExecutor;
     }
+
+    public IntPtr CurrentInputTag => _ownership?.InputTag ?? IntPtr.Zero;
 
     public static bool IsUnreliableForBackgroundPost(string? processName, string? windowClassName)
     {
@@ -66,7 +83,8 @@ public sealed class InputEngine : IInputBackend
         RectBox? highlightRect = null,
         string mode = "auto",
         bool backgroundOnlyLock = false,
-        string? label = null)
+        string? label = null,
+        ForegroundExecutionContext? fgCtx = null)
     {
         var sw = Stopwatch.StartNew();
         string btn = (button ?? "left").ToLowerInvariant();
@@ -141,18 +159,59 @@ public sealed class InputEngine : IInputBackend
             };
         }
 
-        // Tier 2: Atomic Micro-Takeover with strict focus + SendInput return verification
-        var pulse = ExecuteAtomicMousePulse(targetHwnd, screenX, screenY, btn, forceFg);
-        if (!pulse.ok)
+        // Tier 2: Delegate foreground click through authoritative Broker when connected
+        if (!_isBrokerExecutor && TryDispatchForegroundViaBroker(
+            targetHwnd,
+            "click",
+            fgCtx,
+            req =>
+            {
+                req.X = screenX;
+                req.Y = screenY;
+                req.Button = btn;
+                req.HighlightRect = highlightRect;
+                req.Mode = mode;
+                req.Label = label;
+            },
+            out var brokerClickRes))
+        {
+            return brokerClickRes;
+        }
+
+        // Tier 2 local execution (Broker in-process executor or headless/offline mode)
+        return ExecuteForegroundClick(targetHwnd, screenX, screenY, btn, forceFg, highlightRect, fgCtx, sw);
+    }
+
+    public ActionResult ExecuteForegroundClick(
+        IntPtr targetHwnd,
+        int screenX,
+        int screenY,
+        string button,
+        bool forceFg,
+        RectBox? highlightRect,
+        ForegroundExecutionContext? fgCtx,
+        Stopwatch? existingSw = null)
+    {
+        var sw = existingSw ?? Stopwatch.StartNew();
+        string btn = (button ?? "left").ToLowerInvariant();
+        bool abortOnUser = fgCtx?.AbortOnUserInput ?? true;
+        bool restoreCursor = (fgCtx?.RestoreCursor ?? true) && !forceFg;
+        long? baselineEpoch = ResolveBaselineEpoch(fgCtx?.BaselineUserInputEpoch, abortOnUser);
+
+        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+            return UserInterruptedResult("click", targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
+
+        Win32.GetCursorPos(out var savedCursor);
+        if (!EnsureForegroundFocus(targetHwnd, fgCtx?.SkipFocusIfAlreadyTarget ?? false, out string? focusCause))
         {
             return new ActionResult
             {
                 Success = false,
                 Action = "click",
                 Delivery = "error",
-                ErrorCode = pulse.errorCode,
-                SuspectedCause = pulse.suspectedCause,
-                Message = pulse.message ?? "Atomic mouse click failed.",
+                ErrorCode = "focus_failed",
+                SuspectedCause = focusCause,
+                Message = "Failed to focus exact target window before click; aborted to avoid clicking wrong window.",
                 TargetHwndHex = FormatHwndOrNull(targetHwnd),
                 TargetScreenX = screenX,
                 TargetScreenY = screenY,
@@ -160,12 +219,51 @@ public sealed class InputEngine : IInputBackend
             };
         }
 
+        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+            return UserInterruptedResult("click", targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
+
+        bool cursorRestored = false;
+        bool interrupted = false;
+        try
+        {
+            var res = SendHardwareMouseClickChecked(targetHwnd, screenX, screenY, btn, baselineEpoch, abortOnUser);
+            if (!res.ok)
+            {
+                interrupted = res.errorCode == "user_interrupted";
+                if (interrupted)
+                    return UserInterruptedResult("click", targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
+
+                return new ActionResult
+                {
+                    Success = false,
+                    Action = "click",
+                    Delivery = "error",
+                    ErrorCode = res.errorCode,
+                    SuspectedCause = res.suspectedCause,
+                    Message = res.message ?? "Atomic mouse click failed.",
+                    TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                    TargetScreenX = screenX,
+                    TargetScreenY = screenY,
+                    ElapsedMs = sw.ElapsedMilliseconds
+                };
+            }
+            Thread.Sleep(15);
+        }
+        finally
+        {
+            if (restoreCursor && !interrupted && !CheckUserInterrupted(baselineEpoch, abortOnUser))
+            {
+                cursorRestored = RestoreCursorTagged(savedCursor.X, savedCursor.Y, targetHwnd);
+            }
+        }
+
         return new ActionResult
         {
             Success = true,
             Action = "click",
-            Delivery = pulse.restored ? "foreground_micro_takeover" : "foreground_direct",
-            Message = pulse.restored
+            Delivery = cursorRestored ? "foreground_micro_takeover" : "foreground_direct",
+            CursorRestored = cursorRestored,
+            Message = cursorRestored
                 ? "Executed atomic click and immediately restored your physical cursor."
                 : "Executed foreground hardware click.",
             TargetHwndHex = FormatHwndOrNull(targetHwnd),
@@ -184,18 +282,50 @@ public sealed class InputEngine : IInputBackend
         bool clearFirst = false,
         bool pressEnter = false,
         string mode = "auto",
-        bool backgroundOnlyLock = false)
+        bool backgroundOnlyLock = false,
+        TypeInputOptions? typeOptions = null)
     {
         var sw = Stopwatch.StartNew();
-        bool strictBg = backgroundOnlyLock || string.Equals(mode, "background", StringComparison.OrdinalIgnoreCase);
-        bool forceFg = !backgroundOnlyLock && string.Equals(mode, "foreground", StringComparison.OrdinalIgnoreCase);
+        bool effectiveClear = typeOptions?.ClearFirst ?? clearFirst;
+        bool effectivePressEnter = typeOptions?.PressEnter ?? pressEnter;
+        string effectiveMode = typeOptions?.Mode ?? mode;
+        bool effectiveBgLock = typeOptions?.BackgroundOnlyLock ?? backgroundOnlyLock;
+        string textMode = effectiveClear
+            ? "replace"
+            : (string.IsNullOrWhiteSpace(typeOptions?.TextMode) ? "insert" : typeOptions!.TextMode);
+        string newlinePolicy = typeOptions?.NewlinePolicy ?? "preserve";
+        bool allowSubmit = typeOptions?.AllowSubmit ?? false;
+        bool abortOnUser = typeOptions?.AbortOnUserInput ?? true;
+        bool strictBg = effectiveBgLock || string.Equals(effectiveMode, "background", StringComparison.OrdinalIgnoreCase);
+        bool forceFg = !effectiveBgLock && string.Equals(effectiveMode, "foreground", StringComparison.OrdinalIgnoreCase);
+
+        string procName = targetHwnd != IntPtr.Zero ? (_windows.BuildWindowInfo(targetHwnd)?.ProcessName ?? "") : "";
+        string winClass = targetHwnd != IntPtr.Zero ? Win32.GetWindowClass(targetHwnd) : "";
+
+        // Plan safe multiline delivery upfront (A03: never accidentally submit chat drafts!)
+        var mlPlan = TypeVerification.PlanMultilineStrategy(
+            text, procName, winClass, newlinePolicy, effectivePressEnter, allowSubmit, strictBg);
+        if (mlPlan.Strategy == MultilineDeliveryStrategy.Unsupported)
+        {
+            return new ActionResult
+            {
+                Success = false,
+                Action = "type",
+                Delivery = "blocked",
+                ErrorCode = mlPlan.ErrorCode ?? "multiline_input_unsupported",
+                Retryable = false,
+                Message = mlPlan.Message ?? "Multiline input could trigger unintended submission.",
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                ElapsedMs = sw.ElapsedMilliseconds
+            };
+        }
 
         var mon = targetHwnd != IntPtr.Zero ? DpiHelper.GetMonitorForWindow(targetHwnd) : DpiHelper.GetMonitorForPoint(0, 0);
         if (targetRect.HasValue && !targetRect.Value.IsEmpty)
         {
             _hud.NotifyCursorVisual(
                 WinPilotStrings.Current.FormatTypeText(Truncate(text, 20)),
-                strictBg ? "background" : mode,
+                strictBg ? "background" : effectiveMode,
                 targetRect.Value.CenterX,
                 targetRect.Value.CenterY,
                 targetRect,
@@ -204,37 +334,112 @@ public sealed class InputEngine : IInputBackend
         }
         else
         {
-            _hud.NotifyAction(WinPilotStrings.Current.FormatTypeText(Truncate(text, 20)), strictBg ? "background" : mode, mon.Bounds, mon.DpiScale);
+            _hud.NotifyAction(WinPilotStrings.Current.FormatTypeText(Truncate(text, 20)), strictBg ? "background" : effectiveMode, mon.Bounds, mon.DpiScale);
         }
 
-        // Tier 1A: Pure background UIA ValuePattern (no cursor move, no IME interference!)
-        if (!forceFg && uiaElement != null && !pressEnter)
+        // Tier 1A: Pure background UIA ValuePattern with staged readback verification (A01, A02) + capability cache
+        string? controlCapKey = null;
+        if (uiaElement != null)
         {
-            if (TryUiaSetValue(uiaElement, text, clearFirst))
+            try
             {
-                return new ActionResult
+                string ct = uiaElement.Current.ControlType?.ProgrammaticName?.Replace("ControlType.", "") ?? "";
+                string aid = uiaElement.Current.AutomationId ?? "";
+                controlCapKey = TypeVerification.BuildControlCapabilityKey(procName, winClass, ct, aid);
+            }
+            catch { }
+        }
+
+        bool skipUnreliableUiaValue = !strictBg && TypeVerification.IsKnownValuePatternUnreliable(controlCapKey, winClass);
+
+        if (!forceFg && uiaElement != null && !effectivePressEnter && !skipUnreliableUiaValue)
+        {
+            string uiaWriteMode = effectiveClear ? "replace" : (textMode == "replace" ? "replace" : "append");
+            if (TryUiaSetValueWithBefore(uiaElement, text, uiaWriteMode == "replace", out string? beforeVal, out ValuePattern? vp))
+            {
+                if (vp != null)
                 {
-                    Success = true,
-                    Action = "type",
-                    Delivery = "background_uia:ValuePattern",
-                    Message = "Set field text directly via UIA ValuePattern without touching focus or IME.",
-                    TargetHwndHex = FormatHwndOrNull(targetHwnd),
-                    HighlightRectScreen = targetRect,
-                    ElapsedMs = sw.ElapsedMilliseconds
-                };
+                    // Staged readback at 15ms, 45ms, 100ms (A01: avoids double-typing on slow React/Electron commit!)
+                    var probe = TypeVerification.ProbeUiaValueStaged(
+                        () => vp.Current.Value,
+                        beforeVal,
+                        text,
+                        uiaWriteMode);
+
+                    if (probe.Verdict == ValueReadbackVerdict.Matched)
+                    {
+                        return new ActionResult
+                        {
+                            Success = true,
+                            Action = "type",
+                            Delivery = "background_uia:ValuePattern",
+                            Message = "Set field text via UIA ValuePattern and verified readback.",
+                            TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                            HighlightRectScreen = targetRect,
+                            Verification = new VerificationResult
+                            {
+                                Status = "verified",
+                                Method = "uia_readback_staged",
+                                Detail = $"Matched after {probe.ProbesRun} probe(s) ({probe.TotalWaitMs}ms).",
+                                ElapsedMs = probe.TotalWaitMs
+                            },
+                            ElapsedMs = sw.ElapsedMilliseconds
+                        };
+                    }
+
+                    if (probe.Verdict == ValueReadbackVerdict.PartiallyChanged || probe.Verdict == ValueReadbackVerdict.Unreadable)
+                    {
+                        // Do NOT blind-fallback when value changed partially or became unreadable (prevents duplicate text!)
+                        return new ActionResult
+                        {
+                            Success = true,
+                            Action = "type",
+                            Delivery = "background_uia:ValuePattern",
+                            Message = "UIA ValuePattern wrote text, but readback was partial/unreadable; skipped fallback to prevent duplicate input.",
+                            TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                            HighlightRectScreen = targetRect,
+                            Verification = new VerificationResult
+                            {
+                                Status = "unknown",
+                                Method = "uia_readback_staged",
+                                Detail = $"Verdict={probe.Verdict} after {probe.ProbesRun} probe(s).",
+                                ElapsedMs = probe.TotalWaitMs
+                            },
+                            ElapsedMs = sw.ElapsedMilliseconds
+                        };
+                    }
+
+                    // Confirmed Unchanged after 100ms -> control silently rejected ValuePattern!
+                    TypeVerification.RecordValuePatternRejected(controlCapKey);
+                    if (strictBg)
+                    {
+                        return new ActionResult
+                        {
+                            Success = false,
+                            Action = "type",
+                            Delivery = "blocked",
+                            ErrorCode = "uia_value_rejected",
+                            Retryable = false,
+                            Message = "Target control silently ignored UIA ValuePattern.SetValue (value unchanged after staged readback) and background-only lock is active.",
+                            TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                            ElapsedMs = sw.ElapsedMilliseconds
+                        };
+                    }
+                    // Otherwise (auto mode): cleanly fall through to Tier 2 Unicode typing in this same call!
+                }
             }
         }
 
-        // Tier 1B: Background WM_CHAR directly to child HWND
-        string procName = targetHwnd != IntPtr.Zero ? (_windows.BuildWindowInfo(targetHwnd)?.ProcessName ?? "") : "";
-        string winClass = targetHwnd != IntPtr.Zero ? Win32.GetWindowClass(targetHwnd) : "";
-        if (!forceFg && targetHwnd != IntPtr.Zero && !clearFirst && (strictBg || !IsUnreliableForBackgroundPost(procName, winClass)))
+        // Tier 1B: Background WM_CHAR directly to classic Win32 child HWND
+        if (!forceFg && targetHwnd != IntPtr.Zero && !effectiveClear &&
+            mlPlan.Strategy != MultilineDeliveryStrategy.ShiftEnter &&
+            (strictBg || !IsUnreliableForBackgroundPost(procName, winClass)))
         {
             IntPtr child = targetRect.HasValue && !targetRect.Value.IsEmpty
                 ? Win32.FindDeepestChildAtScreenPoint(targetHwnd, targetRect.Value.CenterX, targetRect.Value.CenterY)
                 : targetHwnd;
 
-            if (TryBackgroundPostText(child, text, pressEnter))
+            if (TryBackgroundPostText(child, text, effectivePressEnter))
             {
                 return new ActionResult
                 {
@@ -263,9 +468,60 @@ public sealed class InputEngine : IInputBackend
             };
         }
 
-        // Tier 2: Foreground Unicode-safe typing with strict focus & SendInput verification
+        // Tier 2: Foreground Unicode-safe typing with input ownership checks (A05) + safe Shift+Enter newlines (A03)
+        var fgCtx = new ForegroundExecutionContext(
+            BaselineUserInputEpoch: typeOptions?.BaselineUserInputEpoch,
+            AbortOnUserInput: abortOnUser,
+            RestoreCursor: typeOptions?.RestoreCursor ?? !forceFg,
+            BrokerToken: typeOptions?.BrokerToken);
+
+        if (!_isBrokerExecutor && TryDispatchForegroundViaBroker(
+            targetHwnd,
+            "type",
+            fgCtx,
+            req =>
+            {
+                req.Text = text;
+                req.HighlightRect = targetRect;
+                req.ClearFirst = effectiveClear;
+                req.PressEnter = effectivePressEnter;
+                req.TextMode = textMode;
+                req.NewlinePolicy = newlinePolicy;
+                req.AllowSubmit = allowSubmit;
+                req.Mode = effectiveMode;
+            },
+            out var brokerTypeRes))
+        {
+            return brokerTypeRes;
+        }
+
+        return ExecuteForegroundType(
+            targetHwnd, text, targetRect, effectiveClear, effectivePressEnter,
+            mlPlan.Strategy == MultilineDeliveryStrategy.ShiftEnter,
+            forceFg, fgCtx, sw);
+    }
+
+    public ActionResult ExecuteForegroundType(
+        IntPtr targetHwnd,
+        string text,
+        RectBox? targetRect,
+        bool clearFirst,
+        bool pressEnter,
+        bool useShiftEnterForNewlines,
+        bool forceFg,
+        ForegroundExecutionContext? fgCtx,
+        Stopwatch? existingSw = null)
+    {
+        var sw = existingSw ?? Stopwatch.StartNew();
+        bool abortOnUser = fgCtx?.AbortOnUserInput ?? true;
+        bool restoreCursor = (fgCtx?.RestoreCursor ?? true) && !forceFg;
+        long? baselineEpoch = ResolveBaselineEpoch(fgCtx?.BaselineUserInputEpoch, abortOnUser);
+
+        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+            return UserInterruptedResult("type", targetHwnd, null, null, sw.ElapsedMilliseconds);
+
         Win32.GetCursorPos(out var savedCursor);
-        if (!EnsureForegroundFocus(targetHwnd, out string? focusCause))
+        if (!EnsureForegroundFocus(targetHwnd, fgCtx?.SkipFocusIfAlreadyTarget ?? false, out string? focusCause))
         {
             return new ActionResult
             {
@@ -274,26 +530,39 @@ public sealed class InputEngine : IInputBackend
                 Delivery = "error",
                 ErrorCode = "focus_failed",
                 SuspectedCause = focusCause,
-                Message = "Failed to focus target window before typing; aborted to prevent injecting text into another window.",
+                Message = "Failed to focus exact target window before typing; aborted to prevent injecting text into another window.",
                 TargetHwndHex = FormatHwndOrNull(targetHwnd),
                 ElapsedMs = sw.ElapsedMilliseconds
             };
         }
 
+        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+            return UserInterruptedResult("type", targetHwnd, null, null, sw.ElapsedMilliseconds);
+
+        bool interrupted = false;
+        bool cursorRestored = false;
         try
         {
             if (targetRect.HasValue && !targetRect.Value.IsEmpty)
             {
-                var clickRes = SendHardwareMouseClickChecked(targetHwnd, targetRect.Value.CenterX, targetRect.Value.CenterY, "left");
+                var clickRes = SendHardwareMouseClickChecked(targetHwnd, targetRect.Value.CenterX, targetRect.Value.CenterY, "left", baselineEpoch, abortOnUser);
                 if (!clickRes.ok)
                 {
-                    return FailInput("type", targetHwnd, clickRes.errorCode!, clickRes.suspectedCause, clickRes.message!, sw.ElapsedMilliseconds);
+                    interrupted = clickRes.errorCode == "user_interrupted";
+                    return interrupted
+                        ? UserInterruptedResult("type", targetHwnd, targetRect.Value.CenterX, targetRect.Value.CenterY, sw.ElapsedMilliseconds)
+                        : FailInput("type", targetHwnd, clickRes.errorCode!, clickRes.suspectedCause, clickRes.message!, sw.ElapsedMilliseconds);
                 }
                 Thread.Sleep(30);
             }
 
             if (clearFirst)
             {
+                if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+                {
+                    interrupted = true;
+                    return UserInterruptedResult("type", targetHwnd, null, null, sw.ElapsedMilliseconds);
+                }
                 var selAll = SendHardwareHotkeyChecked(targetHwnd, "ctrl+a");
                 if (!selAll.ok) return FailInput("type", targetHwnd, selAll.errorCode!, selAll.suspectedCause, selAll.message!, sw.ElapsedMilliseconds);
                 Thread.Sleep(20);
@@ -302,31 +571,43 @@ public sealed class InputEngine : IInputBackend
                 Thread.Sleep(20);
             }
 
-            // Prefer clipboard-free chunked KEYEVENTF_UNICODE (up to 512 chars, or whenever clipboard holds non-text like images/files!)
+            // Prefer clipboard-free chunked KEYEVENTF_UNICODE up to 512 chars or whenever clipboard has non-text data (images/files)
             bool preferClipboard = text.Length > 512 && !ClipboardHasNonTextData();
             InputSendOutcome typeOutcome;
             if (preferClipboard)
             {
+                if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+                {
+                    interrupted = true;
+                    return UserInterruptedResult("type", targetHwnd, null, null, sw.ElapsedMilliseconds);
+                }
                 typeOutcome = PasteTextPreservingClipboard(targetHwnd, text);
                 if (!typeOutcome.ok && typeOutcome.errorCode == "clipboard_write_failed")
                 {
-                    // Fallback safely to chunked Unicode typing without sending Ctrl+V
-                    typeOutcome = SendUnicodeStringChunked(targetHwnd, text);
+                    typeOutcome = SendUnicodeStringChunked(targetHwnd, text, useShiftEnterForNewlines, baselineEpoch, abortOnUser);
                 }
             }
             else
             {
-                typeOutcome = SendUnicodeStringChunked(targetHwnd, text);
+                typeOutcome = SendUnicodeStringChunked(targetHwnd, text, useShiftEnterForNewlines, baselineEpoch, abortOnUser);
             }
 
             if (!typeOutcome.ok)
             {
-                return FailInput("type", targetHwnd, typeOutcome.errorCode!, typeOutcome.suspectedCause, typeOutcome.message!, sw.ElapsedMilliseconds);
+                interrupted = typeOutcome.errorCode == "user_interrupted";
+                return interrupted
+                    ? UserInterruptedResult("type", targetHwnd, null, null, sw.ElapsedMilliseconds)
+                    : FailInput("type", targetHwnd, typeOutcome.errorCode!, typeOutcome.suspectedCause, typeOutcome.message!, sw.ElapsedMilliseconds);
             }
 
             if (pressEnter)
             {
                 Thread.Sleep(25);
+                if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+                {
+                    interrupted = true;
+                    return UserInterruptedResult("type", targetHwnd, null, null, sw.ElapsedMilliseconds);
+                }
                 var enterRes = SendHardwareHotkeyChecked(targetHwnd, "enter");
                 if (!enterRes.ok)
                     return FailInput("type", targetHwnd, enterRes.errorCode!, enterRes.suspectedCause, enterRes.message!, sw.ElapsedMilliseconds);
@@ -336,7 +617,7 @@ public sealed class InputEngine : IInputBackend
             {
                 Success = true,
                 Action = "type",
-                Delivery = forceFg ? "foreground_direct" : "foreground_micro_takeover",
+                Delivery = forceFg ? "foreground_unicode" : "foreground_micro_takeover",
                 Message = "Injected Unicode text cleanly (IME-safe) and verified delivery.",
                 TargetHwndHex = FormatHwndOrNull(targetHwnd),
                 HighlightRectScreen = targetRect,
@@ -345,10 +626,11 @@ public sealed class InputEngine : IInputBackend
         }
         finally
         {
-            if (!forceFg)
+            if (restoreCursor && !interrupted && !CheckUserInterrupted(baselineEpoch, abortOnUser))
             {
-                Win32.SetCursorPos(savedCursor.X, savedCursor.Y);
+                cursorRestored = RestoreCursorTagged(savedCursor.X, savedCursor.Y, targetHwnd);
             }
+            _ = cursorRestored;
         }
     }
 
@@ -357,7 +639,8 @@ public sealed class InputEngine : IInputBackend
         string keys,
         string mode = "auto",
         bool backgroundOnlyLock = false,
-        bool allowSystemShortcut = false)
+        bool allowSystemShortcut = false,
+        ForegroundExecutionContext? fgCtx = null)
     {
         var sw = Stopwatch.StartNew();
         string normalized = NormalizeShortcut(keys);
@@ -412,7 +695,27 @@ public sealed class InputEngine : IInputBackend
             };
         }
 
-        if (!EnsureForegroundFocus(targetHwnd, out string? focusCause))
+        if (!_isBrokerExecutor && TryDispatchForegroundViaBroker(
+            targetHwnd,
+            "hotkey",
+            fgCtx,
+            req =>
+            {
+                req.Keys = keys;
+                req.Mode = mode;
+                req.AllowSystemShortcut = allowSystemShortcut;
+            },
+            out var brokerHotkeyRes))
+        {
+            return brokerHotkeyRes;
+        }
+
+        bool abortOnUser = fgCtx?.AbortOnUserInput ?? true;
+        long? baselineEpoch = ResolveBaselineEpoch(fgCtx?.BaselineUserInputEpoch, abortOnUser);
+        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+            return UserInterruptedResult("hotkey", targetHwnd, null, null, sw.ElapsedMilliseconds);
+
+        if (!EnsureForegroundFocus(targetHwnd, fgCtx?.SkipFocusIfAlreadyTarget ?? false, out string? focusCause))
         {
             return new ActionResult
             {
@@ -421,11 +724,14 @@ public sealed class InputEngine : IInputBackend
                 Delivery = "error",
                 ErrorCode = "focus_failed",
                 SuspectedCause = focusCause,
-                Message = $"Failed to focus target window before sending '{keys}'; aborted to prevent sending shortcut to wrong window.",
+                Message = $"Failed to focus exact target window before sending '{keys}'; aborted to prevent sending shortcut to wrong window.",
                 TargetHwndHex = FormatHwndOrNull(targetHwnd),
                 ElapsedMs = sw.ElapsedMilliseconds
             };
         }
+
+        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+            return UserInterruptedResult("hotkey", targetHwnd, null, null, sw.ElapsedMilliseconds);
 
         var outcome = SendHardwareHotkeyChecked(targetHwnd, normalized);
         if (!outcome.ok)
@@ -452,7 +758,8 @@ public sealed class InputEngine : IInputBackend
         int amount = 3,
         AutomationElement? uiaElement = null,
         string mode = "auto",
-        bool backgroundOnlyLock = false)
+        bool backgroundOnlyLock = false,
+        ForegroundExecutionContext? fgCtx = null)
     {
         var sw = Stopwatch.StartNew();
         string dir = (direction ?? "down").ToLowerInvariant();
@@ -517,42 +824,72 @@ public sealed class InputEngine : IInputBackend
             };
         }
 
-        // Tier 2: Atomic save-and-restore hardware scroll
+        if (!_isBrokerExecutor && TryDispatchForegroundViaBroker(
+            targetHwnd,
+            "scroll",
+            fgCtx,
+            req =>
+            {
+                req.X = screenX;
+                req.Y = screenY;
+                req.Direction = dir;
+                req.Amount = steps;
+                req.Mode = mode;
+            },
+            out var brokerScrollRes))
+        {
+            return brokerScrollRes;
+        }
+
+        // Tier 2: Atomic save-and-restore hardware scroll with ownership check
+        bool abortOnUser = fgCtx?.AbortOnUserInput ?? true;
+        bool restoreCursor = fgCtx?.RestoreCursor ?? true;
+        long? baselineEpoch = ResolveBaselineEpoch(fgCtx?.BaselineUserInputEpoch, abortOnUser);
+        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+            return UserInterruptedResult("scroll", targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
+
         Win32.GetCursorPos(out var saved);
+        bool cursorRestored = false;
+        bool interrupted = false;
         try
         {
             var (dx, dy) = DpiHelper.ToSendInputVirtualCoords(screenX, screenY);
             bool isHoriz = dir is "left" or "right";
             int wheelDelta = (dir is "up" or "right" ? 120 : -120) * steps;
 
-            var inputs = new[]
-            {
-                MakeMouseInput(dx, dy, Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK),
-                MakeMouseInput(0, 0, isHoriz ? Win32.MOUSEEVENTF_HWHEEL : Win32.MOUSEEVENTF_WHEEL, unchecked((uint)wheelDelta))
-            };
-            var outcome = SendInputsChecked(inputs, targetHwnd, null);
-            if (!outcome.ok)
-            {
-                return FailInput("scroll", targetHwnd, outcome.errorCode!, outcome.suspectedCause, outcome.message!, sw.ElapsedMilliseconds);
-            }
-            Thread.Sleep(15);
+            var moveOutcome = SendInputsChecked([MakeMouseInput(dx, dy, Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK)], targetHwnd, null);
+            if (!moveOutcome.ok) return FailInput("scroll", targetHwnd, moveOutcome.errorCode!, moveOutcome.suspectedCause, moveOutcome.message!, sw.ElapsedMilliseconds);
 
-            return new ActionResult
+            if (CheckUserInterrupted(baselineEpoch, abortOnUser))
             {
-                Success = true,
-                Action = "scroll",
-                Delivery = "foreground_micro_takeover",
-                Message = $"Scrolled {dir} and restored physical cursor.",
-                TargetHwndHex = FormatHwndOrNull(targetHwnd),
-                TargetScreenX = screenX,
-                TargetScreenY = screenY,
-                ElapsedMs = sw.ElapsedMilliseconds
-            };
+                interrupted = true;
+                return UserInterruptedResult("scroll", targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
+            }
+
+            var wheelOutcome = SendInputsChecked([MakeMouseInput(0, 0, isHoriz ? Win32.MOUSEEVENTF_HWHEEL : Win32.MOUSEEVENTF_WHEEL, unchecked((uint)wheelDelta))], targetHwnd, null);
+            if (!wheelOutcome.ok) return FailInput("scroll", targetHwnd, wheelOutcome.errorCode!, wheelOutcome.suspectedCause, wheelOutcome.message!, sw.ElapsedMilliseconds);
+            Thread.Sleep(15);
         }
         finally
         {
-            Win32.SetCursorPos(saved.X, saved.Y);
+            if (restoreCursor && !interrupted && !CheckUserInterrupted(baselineEpoch, abortOnUser))
+            {
+                cursorRestored = RestoreCursorTagged(saved.X, saved.Y, targetHwnd);
+            }
         }
+
+        return new ActionResult
+        {
+            Success = true,
+            Action = "scroll",
+            Delivery = "foreground_micro_takeover",
+            CursorRestored = cursorRestored,
+            Message = $"Scrolled {dir} and restored physical cursor.",
+            TargetHwndHex = FormatHwndOrNull(targetHwnd),
+            TargetScreenX = screenX,
+            TargetScreenY = screenY,
+            ElapsedMs = sw.ElapsedMilliseconds
+        };
     }
 
     public ActionResult Drag(
@@ -562,7 +899,8 @@ public sealed class InputEngine : IInputBackend
         int toX,
         int toY,
         string mode = "auto",
-        bool backgroundOnlyLock = false)
+        bool backgroundOnlyLock = false,
+        ForegroundExecutionContext? fgCtx = null)
     {
         var sw = Stopwatch.StartNew();
         if (backgroundOnlyLock || string.Equals(mode, "background", StringComparison.OrdinalIgnoreCase))
@@ -582,8 +920,31 @@ public sealed class InputEngine : IInputBackend
         var mon = DpiHelper.GetMonitorForPoint(fromX, fromY);
         _hud.NotifyCursorVisual(WinPilotStrings.Current.FormatDrag(fromX, fromY, toX, toY), mode, fromX, fromY, null, mon.Bounds, mon.DpiScale);
 
+        if (!_isBrokerExecutor && TryDispatchForegroundViaBroker(
+            targetHwnd,
+            "drag",
+            fgCtx,
+            req =>
+            {
+                req.X = fromX;
+                req.Y = fromY;
+                req.ToX = toX;
+                req.ToY = toY;
+                req.Mode = mode;
+            },
+            out var brokerDragRes))
+        {
+            return brokerDragRes;
+        }
+
+        bool abortOnUser = fgCtx?.AbortOnUserInput ?? true;
+        bool restoreCursor = fgCtx?.RestoreCursor ?? true;
+        long? baselineEpoch = ResolveBaselineEpoch(fgCtx?.BaselineUserInputEpoch, abortOnUser);
+        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+            return UserInterruptedResult("drag", targetHwnd, fromX, fromY, sw.ElapsedMilliseconds);
+
         Win32.GetCursorPos(out var saved);
-        if (!EnsureForegroundFocus(targetHwnd, out string? focusCause))
+        if (!EnsureForegroundFocus(targetHwnd, fgCtx?.SkipFocusIfAlreadyTarget ?? false, out string? focusCause))
         {
             return new ActionResult
             {
@@ -592,19 +953,27 @@ public sealed class InputEngine : IInputBackend
                 Delivery = "error",
                 ErrorCode = "focus_failed",
                 SuspectedCause = focusCause,
-                Message = "Failed to focus target window before drag.",
+                Message = "Failed to focus exact target window before drag.",
                 TargetHwndHex = FormatHwndOrNull(targetHwnd),
                 ElapsedMs = sw.ElapsedMilliseconds
             };
         }
 
         bool leftDownSent = false;
+        bool interrupted = false;
+        bool cursorRestored = false;
         try
         {
             var (fx, fy) = DpiHelper.ToSendInputVirtualCoords(fromX, fromY);
             var moveStart = SendInputsChecked([MakeMouseInput(fx, fy, Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK)], targetHwnd, null);
             if (!moveStart.ok) return FailInput("drag", targetHwnd, moveStart.errorCode!, moveStart.suspectedCause, moveStart.message!, sw.ElapsedMilliseconds);
             Thread.Sleep(15);
+
+            if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+            {
+                interrupted = true;
+                return UserInterruptedResult("drag", targetHwnd, fromX, fromY, sw.ElapsedMilliseconds);
+            }
 
             var down = SendInputsChecked([MakeMouseInput(fx, fy, Win32.MOUSEEVENTF_LEFTDOWN | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK)], targetHwnd, null);
             if (!down.ok) return FailInput("drag", targetHwnd, down.errorCode!, down.suspectedCause, down.message!, sw.ElapsedMilliseconds);
@@ -613,6 +982,11 @@ public sealed class InputEngine : IInputBackend
             const int steps = 12;
             for (int i = 1; i <= steps; i++)
             {
+                if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+                {
+                    interrupted = true;
+                    return UserInterruptedResult("drag", targetHwnd, fromX, fromY, sw.ElapsedMilliseconds);
+                }
                 double t = (double)i / steps;
                 int ix = (int)Math.Round(fromX + (toX - fromX) * t);
                 int iy = (int)Math.Round(fromY + (toY - fromY) * t);
@@ -629,33 +1003,36 @@ public sealed class InputEngine : IInputBackend
 
             _hud.AnimateVirtualCursor(toX, toY);
             Thread.Sleep(15);
-
-            return new ActionResult
-            {
-                Success = true,
-                Action = "drag",
-                Delivery = "foreground_micro_takeover",
-                Message = $"Dragged from ({fromX},{fromY}) to ({toX},{toY}) and restored physical cursor.",
-                TargetHwndHex = FormatHwndOrNull(targetHwnd),
-                TargetScreenX = toX,
-                TargetScreenY = toY,
-                ElapsedMs = sw.ElapsedMilliseconds
-            };
         }
         finally
         {
             if (leftDownSent)
             {
-                // Release mouse button if drag aborted midway
-                var (tx, ty) = DpiHelper.ToSendInputVirtualCoords(toX, toY);
-                var rel = new[] { MakeMouseInput(tx, ty, Win32.MOUSEEVENTF_LEFTUP | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK) };
+                // Always release mouse button so left-button never sticks on abort!
+                var rel = new[] { MakeMouseInput(0, 0, Win32.MOUSEEVENTF_LEFTUP) };
                 Win32.SendInput(1, rel, Marshal.SizeOf<Win32.INPUT>());
             }
-            Win32.SetCursorPos(saved.X, saved.Y);
+            if (restoreCursor && !interrupted && !CheckUserInterrupted(baselineEpoch, abortOnUser))
+            {
+                cursorRestored = RestoreCursorTagged(saved.X, saved.Y, targetHwnd);
+            }
         }
+
+        return new ActionResult
+        {
+            Success = true,
+            Action = "drag",
+            Delivery = "foreground_micro_takeover",
+            CursorRestored = cursorRestored,
+            Message = $"Dragged from ({fromX},{fromY}) to ({toX},{toY}) and restored physical cursor.",
+            TargetHwndHex = FormatHwndOrNull(targetHwnd),
+            TargetScreenX = toX,
+            TargetScreenY = toY,
+            ElapsedMs = sw.ElapsedMilliseconds
+        };
     }
 
-    // --- Checked SendInput Evaluation (Testable Static Core) ---
+    // --- Checked SendInput Evaluation & Testable Interruption Sequences (A04, A05) ---
 
     public readonly record struct InputSendOutcome(bool ok, string? errorCode = null, string? suspectedCause = null, string? message = null);
 
@@ -683,14 +1060,154 @@ public sealed class InputEngine : IInputBackend
             $"SendInput partially delivered {sent}/{expected} events; modifier cleanup executed.");
     }
 
-    private static InputSendOutcome SendInputsChecked(Win32.INPUT[] inputs, IntPtr targetHwnd, ushort[]? modifiersToReleaseOnPartial)
+    /// <summary>
+    /// Deterministic testable click pipeline (A04): checks UserInputEpoch between move and down,
+    /// and between double-click iterations, aborting immediately if user takes over.
+    /// </summary>
+    public static InputSendOutcome RunCheckedClickPipeline(
+        int clicks,
+        Func<bool> isUserInterrupted,
+        Func<InputSendOutcome> sendMove,
+        Func<InputSendOutcome> sendClickPair,
+        Action<int> sleep)
+    {
+        if (isUserInterrupted())
+            return new InputSendOutcome(false, "user_interrupted", null, "User input detected before mouse move.");
+
+        var moveRes = sendMove();
+        if (!moveRes.ok) return moveRes;
+        sleep(8);
+
+        for (int i = 0; i < clicks; i++)
+        {
+            if (isUserInterrupted())
+                return new InputSendOutcome(false, "user_interrupted", null, "User input detected after mouse move; click aborted.");
+
+            var clickRes = sendClickPair();
+            if (!clickRes.ok) return clickRes;
+
+            if (i + 1 < clicks)
+            {
+                sleep(40);
+                if (isUserInterrupted())
+                    return new InputSendOutcome(false, "user_interrupted", null, "User input detected between double-click pulses.");
+            }
+        }
+        return new InputSendOutcome(true);
+    }
+
+    /// <summary>
+    /// Deterministic testable Unicode chunking pipeline (A03 + A05):
+    /// - Encodes '\n' as Shift+Enter when useShiftEnterForNewlines=true (never accidental submit!)
+    /// - Checks UserInputEpoch before EVERY chunk and aborts cleanly if user intervenes.
+    /// </summary>
+    public static InputSendOutcome RunCheckedUnicodePipeline(
+        string text,
+        bool useShiftEnterForNewlines,
+        int chunkChars,
+        IntPtr inputTag,
+        Func<bool> isUserInterrupted,
+        Func<Win32.INPUT[], InputSendOutcome> sendChunk,
+        Action<int> sleep)
+    {
+        int limit = Math.Max(1, chunkChars);
+        var batch = new List<Win32.INPUT>(limit * 2 + 8);
+        int charsInChunk = 0;
+
+        for (int idx = 0; idx < text.Length; idx++)
+        {
+            char c = text[idx];
+            if (c == '\r') continue;
+
+            if (c == '\n')
+            {
+                if (useShiftEnterForNewlines)
+                {
+                    batch.Add(MakeKeyInputStatic(0x10, false, inputTag)); // Shift down
+                    batch.Add(MakeKeyInputStatic(0x0D, false, inputTag)); // Enter down
+                    batch.Add(MakeKeyInputStatic(0x0D, true, inputTag));  // Enter up
+                    batch.Add(MakeKeyInputStatic(0x10, true, inputTag));  // Shift up
+                }
+                else
+                {
+                    batch.Add(MakeKeyInputStatic(0x0D, false, inputTag));
+                    batch.Add(MakeKeyInputStatic(0x0D, true, inputTag));
+                }
+            }
+            else
+            {
+                batch.Add(new Win32.INPUT
+                {
+                    type = Win32.INPUT_KEYBOARD,
+                    u = new Win32.InputUnion
+                    {
+                        ki = new Win32.KEYBDINPUT { wVk = 0, wScan = c, dwFlags = Win32.KEYEVENTF_UNICODE, dwExtraInfo = inputTag }
+                    }
+                });
+                batch.Add(new Win32.INPUT
+                {
+                    type = Win32.INPUT_KEYBOARD,
+                    u = new Win32.InputUnion
+                    {
+                        ki = new Win32.KEYBDINPUT { wVk = 0, wScan = c, dwFlags = Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP, dwExtraInfo = inputTag }
+                    }
+                });
+            }
+
+            charsInChunk++;
+            if (charsInChunk >= limit)
+            {
+                if (isUserInterrupted())
+                    return new InputSendOutcome(false, "user_interrupted", null, "User input detected before Unicode chunk; typing aborted.");
+
+                var res = sendChunk(batch.ToArray());
+                if (!res.ok) return res;
+                batch.Clear();
+                charsInChunk = 0;
+                sleep(8);
+            }
+        }
+
+        if (batch.Count > 0)
+        {
+            if (isUserInterrupted())
+                return new InputSendOutcome(false, "user_interrupted", null, "User input detected before final Unicode chunk; typing aborted.");
+
+            return sendChunk(batch.ToArray());
+        }
+
+        return new InputSendOutcome(true);
+    }
+
+    private long? ResolveBaselineEpoch(long? explicitBaseline, bool abortOnUser)
+    {
+        if (!abortOnUser || _ownership == null) return null;
+        return explicitBaseline ?? _ownership.UserInputEpoch;
+    }
+
+    private bool CheckUserInterrupted(long? baselineEpoch, bool abortOnUser)
+    {
+        if (!abortOnUser || _ownership == null || !baselineEpoch.HasValue) return false;
+        return !_ownership.IsHealthy || _ownership.HasUserIntervenedSince(baselineEpoch.Value);
+    }
+
+    private bool RestoreCursorTagged(int screenX, int screenY, IntPtr targetHwnd)
+    {
+        var (dx, dy) = DpiHelper.ToSendInputVirtualCoords(screenX, screenY);
+        var res = SendInputsChecked(
+            [MakeMouseInput(dx, dy, Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK)],
+            targetHwnd,
+            null);
+        return res.ok;
+    }
+
+    private InputSendOutcome SendInputsChecked(Win32.INPUT[] inputs, IntPtr targetHwnd, ushort[]? modifiersToReleaseOnPartial)
     {
         if (inputs.Length == 0) return new InputSendOutcome(true);
         uint sent = Win32.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Win32.INPUT>());
         if (sent == (uint)inputs.Length)
             return new InputSendOutcome(true);
 
-        // If partial input occurred during a modifier chord, immediately emit KEYUP for all modifiers so keys never stick!
         if (sent > 0 && modifiersToReleaseOnPartial is { Length: > 0 })
         {
             var cleanup = modifiersToReleaseOnPartial.Select(vk => MakeKeyInput(vk, keyUp: true)).ToArray();
@@ -701,32 +1218,29 @@ public sealed class InputEngine : IInputBackend
         return EvaluateSendInputResult(sent, inputs.Length, higherIntegrity);
     }
 
-    private bool EnsureForegroundFocus(IntPtr targetHwnd, out string? suspectedCause)
+    private bool EnsureForegroundFocus(IntPtr targetHwnd, bool skipIfAlreadyTarget, out string? suspectedCause)
     {
         suspectedCause = null;
         if (targetHwnd == IntPtr.Zero) return true;
+
+        IntPtr curFg = Win32.GetForegroundWindow();
+        if (skipIfAlreadyTarget && WindowOwnership.IsApprovedForegroundTarget(targetHwnd, curFg))
+            return true;
 
         bool focused = _windows.FocusWindow(targetHwnd);
         if (!focused)
         {
             Thread.Sleep(25);
             IntPtr fg = Win32.GetForegroundWindow();
-            if (fg == targetHwnd)
-            {
-                focused = true;
-            }
-            else if (fg != IntPtr.Zero)
-            {
-                // Allow owned child/popup dialogs belonging to the exact same process
-                Win32.GetWindowThreadProcessId(targetHwnd, out uint targetPid);
-                Win32.GetWindowThreadProcessId(fg, out uint fgPid);
-                if (targetPid != 0 && fgPid == targetPid)
-                    focused = true;
-            }
+            // STRICT A06 check: only exact target HWND or verified owned popup/child in owner chain!
+            focused = WindowOwnership.IsApprovedForegroundTarget(targetHwnd, fg);
         }
         else
         {
             Thread.Sleep(20);
+            IntPtr fg = Win32.GetForegroundWindow();
+            if (fg != IntPtr.Zero && !WindowOwnership.IsApprovedForegroundTarget(targetHwnd, fg))
+                focused = false;
         }
 
         if (!focused && Win32.IsTargetHigherIntegrity(targetHwnd))
@@ -774,15 +1288,19 @@ public sealed class InputEngine : IInputBackend
         return false;
     }
 
-    private static bool TryUiaSetValue(AutomationElement el, string text, bool clearFirst)
+    private static bool TryUiaSetValueWithBefore(AutomationElement el, string text, bool clearFirst, out string? beforeValue, out ValuePattern? pattern)
     {
+        beforeValue = null;
+        pattern = null;
         try
         {
             if (el.TryGetCurrentPattern(ValuePattern.Pattern, out object? valObj) && valObj is ValuePattern vp)
             {
                 if (vp.Current.IsReadOnly) return false;
-                string newValue = clearFirst ? text : (vp.Current.Value ?? string.Empty) + text;
+                beforeValue = vp.Current.Value ?? string.Empty;
+                string newValue = clearFirst ? text : beforeValue + text;
                 vp.SetValue(newValue);
+                pattern = vp;
                 return true;
             }
         }
@@ -881,35 +1399,13 @@ public sealed class InputEngine : IInputBackend
 
     // --- Tier 2 Atomic Micro-Takeover Helpers ---
 
-    private (bool ok, bool restored, string? errorCode, string? suspectedCause, string? message) ExecuteAtomicMousePulse(
-        IntPtr targetHwnd, int screenX, int screenY, string button, bool keepForeground)
-    {
-        Win32.GetCursorPos(out var savedCursor);
-        if (!EnsureForegroundFocus(targetHwnd, out string? focusCause))
-        {
-            return (false, false, "focus_failed", focusCause, "Failed to focus target window before click; aborted to avoid clicking wrong window.");
-        }
-
-        try
-        {
-            var res = SendHardwareMouseClickChecked(targetHwnd, screenX, screenY, button);
-            if (!res.ok)
-            {
-                return (false, false, res.errorCode, res.suspectedCause, res.message);
-            }
-            Thread.Sleep(15);
-            return (true, !keepForeground, null, null, null);
-        }
-        finally
-        {
-            if (!keepForeground)
-            {
-                Win32.SetCursorPos(savedCursor.X, savedCursor.Y);
-            }
-        }
-    }
-
-    private static InputSendOutcome SendHardwareMouseClickChecked(IntPtr targetHwnd, int screenX, int screenY, string button)
+    private InputSendOutcome SendHardwareMouseClickChecked(
+        IntPtr targetHwnd,
+        int screenX,
+        int screenY,
+        string button,
+        long? baselineEpoch,
+        bool abortOnUser)
     {
         var (dx, dy) = DpiHelper.ToSendInputVirtualCoords(screenX, screenY);
         const uint moveAbs = Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK;
@@ -932,34 +1428,29 @@ public sealed class InputEngine : IInputBackend
         }
 
         int clicks = button == "double" ? 2 : 1;
-        var moveRes = SendInputsChecked([MakeMouseInput(dx, dy, moveAbs)], targetHwnd, null);
-        if (!moveRes.ok) return moveRes;
-        Thread.Sleep(8);
-
-        for (int i = 0; i < clicks; i++)
-        {
-            var inputs = new[]
+        return RunCheckedClickPipeline(
+            clicks,
+            () => CheckUserInterrupted(baselineEpoch, abortOnUser),
+            () => SendInputsChecked([MakeMouseInput(dx, dy, moveAbs)], targetHwnd, null),
+            () =>
             {
-                MakeMouseInput(dx, dy, downFlag | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK),
-                MakeMouseInput(dx, dy, upFlag | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK)
-            };
-            var clickRes = SendInputsChecked(inputs, targetHwnd, null);
-            if (!clickRes.ok)
-            {
-                // Release button if partial (down delivered, up missed)
-                if (clickRes.errorCode == "input_partial")
+                var inputs = new[]
+                {
+                    MakeMouseInput(dx, dy, downFlag | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK),
+                    MakeMouseInput(dx, dy, upFlag | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK)
+                };
+                var clickRes = SendInputsChecked(inputs, targetHwnd, null);
+                if (!clickRes.ok && clickRes.errorCode == "input_partial")
                 {
                     var rel = new[] { MakeMouseInput(dx, dy, upFlag | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK) };
                     Win32.SendInput(1, rel, Marshal.SizeOf<Win32.INPUT>());
                 }
                 return clickRes;
-            }
-            if (i + 1 < clicks) Thread.Sleep(40);
-        }
-        return new InputSendOutcome(true);
+            },
+            Thread.Sleep);
     }
 
-    private static Win32.INPUT MakeMouseInput(int dx, int dy, uint flags, uint mouseData = 0) => new()
+    private Win32.INPUT MakeMouseInput(int dx, int dy, uint flags, uint mouseData = 0) => new()
     {
         type = Win32.INPUT_MOUSE,
         u = new Win32.InputUnion
@@ -969,60 +1460,27 @@ public sealed class InputEngine : IInputBackend
                 dx = dx,
                 dy = dy,
                 mouseData = mouseData,
-                dwFlags = flags
+                dwFlags = flags,
+                dwExtraInfo = CurrentInputTag
             }
         }
     };
 
-    private static InputSendOutcome SendUnicodeStringChunked(IntPtr targetHwnd, string text)
+    private InputSendOutcome SendUnicodeStringChunked(
+        IntPtr targetHwnd,
+        string text,
+        bool useShiftEnterForNewlines,
+        long? baselineEpoch,
+        bool abortOnUser)
     {
-        const int chunkChars = 128;
-        var batch = new List<Win32.INPUT>(chunkChars * 2);
-
-        for (int idx = 0; idx < text.Length; idx++)
-        {
-            char c = text[idx];
-            if (c == '\r') continue;
-            if (c == '\n')
-            {
-                // Use Shift+Enter? No, raw Enter key for plain multiline fields; keep standard VK_RETURN
-                batch.Add(MakeKeyInput(0x0D, false));
-                batch.Add(MakeKeyInput(0x0D, true));
-            }
-            else
-            {
-                batch.Add(new Win32.INPUT
-                {
-                    type = Win32.INPUT_KEYBOARD,
-                    u = new Win32.InputUnion
-                    {
-                        ki = new Win32.KEYBDINPUT { wVk = 0, wScan = c, dwFlags = Win32.KEYEVENTF_UNICODE }
-                    }
-                });
-                batch.Add(new Win32.INPUT
-                {
-                    type = Win32.INPUT_KEYBOARD,
-                    u = new Win32.InputUnion
-                    {
-                        ki = new Win32.KEYBDINPUT { wVk = 0, wScan = c, dwFlags = Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP }
-                    }
-                });
-            }
-
-            if (batch.Count >= chunkChars * 2)
-            {
-                var res = SendInputsChecked(batch.ToArray(), targetHwnd, null);
-                if (!res.ok) return res;
-                batch.Clear();
-                Thread.Sleep(8);
-            }
-        }
-
-        if (batch.Count > 0)
-        {
-            return SendInputsChecked(batch.ToArray(), targetHwnd, null);
-        }
-        return new InputSendOutcome(true);
+        return RunCheckedUnicodePipeline(
+            text,
+            useShiftEnterForNewlines,
+            chunkChars: 96,
+            inputTag: CurrentInputTag,
+            isUserInterrupted: () => CheckUserInterrupted(baselineEpoch, abortOnUser),
+            sendChunk: chunk => SendInputsChecked(chunk, targetHwnd, useShiftEnterForNewlines ? [0x10] : null),
+            sleep: Thread.Sleep);
     }
 
     private static bool ClipboardHasNonTextData()
@@ -1041,7 +1499,7 @@ public sealed class InputEngine : IInputBackend
         catch { return false; }
     }
 
-    private static InputSendOutcome PasteTextPreservingClipboard(IntPtr targetHwnd, string text)
+    private InputSendOutcome PasteTextPreservingClipboard(IntPtr targetHwnd, string text)
     {
         string? previous = null;
         bool hadText = false;
@@ -1065,7 +1523,6 @@ public sealed class InputEngine : IInputBackend
             }
         });
 
-        // CRITICAL: Never send Ctrl+V if writing to clipboard failed (prevents pasting stale/wrong user clipboard!)
         if (!writeOk)
         {
             return new InputSendOutcome(false, "clipboard_write_failed", null, "Failed to write text to clipboard; cancelled Ctrl+V.");
@@ -1086,7 +1543,7 @@ public sealed class InputEngine : IInputBackend
         return pasteOutcome;
     }
 
-    private static InputSendOutcome SendHardwareHotkeyChecked(IntPtr targetHwnd, string normalized)
+    private InputSendOutcome SendHardwareHotkeyChecked(IntPtr targetHwnd, string normalized)
     {
         string[] parts = normalized.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (parts.Length == 0)
@@ -1108,7 +1565,10 @@ public sealed class InputEngine : IInputBackend
         return SendInputsChecked(inputs.ToArray(), targetHwnd, modifiers);
     }
 
-    private static Win32.INPUT MakeKeyInput(ushort vk, bool keyUp)
+    private Win32.INPUT MakeKeyInput(ushort vk, bool keyUp)
+        => MakeKeyInputStatic(vk, keyUp, CurrentInputTag);
+
+    private static Win32.INPUT MakeKeyInputStatic(ushort vk, bool keyUp, IntPtr inputTag)
     {
         uint scan = Win32.MapVirtualKey(vk, Win32.MAPVK_VK_TO_VSC);
         uint flags = keyUp ? Win32.KEYEVENTF_KEYUP : 0;
@@ -1121,7 +1581,7 @@ public sealed class InputEngine : IInputBackend
             type = Win32.INPUT_KEYBOARD,
             u = new Win32.InputUnion
             {
-                ki = new Win32.KEYBDINPUT { wVk = vk, wScan = (ushort)scan, dwFlags = flags }
+                ki = new Win32.KEYBDINPUT { wVk = vk, wScan = (ushort)scan, dwFlags = flags, dwExtraInfo = inputTag }
             }
         };
     }
@@ -1190,6 +1650,129 @@ public sealed class InputEngine : IInputBackend
         };
         return vk != 0;
     }
+
+    private bool TryDispatchForegroundViaBroker(
+        IntPtr targetHwnd,
+        string inputAction,
+        ForegroundExecutionContext? fgCtx,
+        Action<BrokerRequest> populate,
+        out ActionResult result)
+    {
+        result = default!;
+        if (_isBrokerExecutor || !_hud.Enabled) return false;
+
+        string? acquiredLeaseId = null;
+        string? brokerInstanceId;
+        string? sessionId;
+        string? leaseId;
+        long leaseEpoch;
+        long userEpoch;
+
+        if (fgCtx?.BrokerToken != null)
+        {
+            brokerInstanceId = fgCtx.BrokerToken.BrokerInstanceId;
+            sessionId = fgCtx.BrokerToken.SessionId;
+            leaseId = fgCtx.BrokerToken.LeaseId;
+            leaseEpoch = fgCtx.BrokerToken.LeaseEpoch;
+            userEpoch = fgCtx.BrokerToken.CapturedUserInputEpoch;
+        }
+        else
+        {
+            var winInfo = targetHwnd != IntPtr.Zero ? _windows.BuildWindowInfo(targetHwnd) : null;
+            var leaseResp = _hud.AcquireDesktopLease(targetHwnd, winInfo?.ProcessId ?? 0, winInfo?.ProcessName, BrokerIpcConstants.HardMaxDesktopLeaseMs);
+            if (leaseResp == null) return false; // Broker v2 unavailable (e.g. headless/mock test) -> fall through to local engine
+
+            if (!leaseResp.Ok || string.IsNullOrWhiteSpace(leaseResp.LeaseId))
+            {
+                result = new ActionResult
+                {
+                    Success = false,
+                    Action = inputAction,
+                    Delivery = leaseResp.ErrorCode is "stopped_by_user" or "paused_by_user" ? "paused" : "blocked",
+                    ErrorCode = leaseResp.ErrorCode ?? "lease_busy",
+                    Retryable = leaseResp.Retryable,
+                    TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                    Message = leaseResp.Message ?? "Desktop exclusive lease rejected by Broker."
+                };
+                return true;
+            }
+
+            acquiredLeaseId = leaseResp.LeaseId;
+            brokerInstanceId = leaseResp.BrokerInstanceId;
+            sessionId = leaseResp.SessionId;
+            leaseId = leaseResp.LeaseId;
+            leaseEpoch = leaseResp.LeaseEpoch;
+            userEpoch = fgCtx?.BaselineUserInputEpoch ?? leaseResp.UserInputEpoch;
+        }
+
+        try
+        {
+            var req = new BrokerRequest
+            {
+                Type = "exec_input",
+                BrokerInstanceId = brokerInstanceId,
+                SessionId = sessionId,
+                LeaseId = leaseId,
+                LeaseEpoch = leaseEpoch,
+                CapturedUserInputEpoch = userEpoch,
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                TargetPid = targetHwnd != IntPtr.Zero ? (_windows.BuildWindowInfo(targetHwnd)?.ProcessId ?? 0) : 0,
+                AbortOnUserInput = fgCtx?.AbortOnUserInput ?? true,
+                InputAction = inputAction
+            };
+            populate(req);
+
+            var resp = _hud.ExecuteForegroundThroughBroker(req, 10000);
+            if (resp == null)
+            {
+                result = new ActionResult
+                {
+                    Success = false,
+                    Action = inputAction,
+                    Delivery = "blocked",
+                    ErrorCode = "broker_unavailable",
+                    TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                    Message = "Lost connection to WinPilot Broker while dispatching foreground input; aborted fail-closed."
+                };
+                return true;
+            }
+
+            result = resp.ActionResult ?? new ActionResult
+            {
+                Success = resp.Ok,
+                Action = inputAction,
+                Delivery = resp.Ok ? "broker_foreground" : "blocked",
+                ErrorCode = resp.ErrorCode,
+                Retryable = resp.Retryable,
+                TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                Message = resp.Message ?? (resp.Ok ? "Executed via Broker." : "Rejected by Broker.")
+            };
+            return true;
+        }
+        finally
+        {
+            if (acquiredLeaseId != null)
+            {
+                _hud.ReleaseDesktopLease(acquiredLeaseId);
+            }
+        }
+    }
+
+    private static ActionResult UserInterruptedResult(string action, IntPtr hwnd, int? x, int? y, long ms) => new()
+    {
+        Success = false,
+        Action = action,
+        Delivery = "interrupted",
+        ErrorCode = "user_interrupted",
+        Retryable = false,
+        FocusRestored = false,
+        CursorRestored = false,
+        TargetHwndHex = FormatHwndOrNull(hwnd),
+        TargetScreenX = x,
+        TargetScreenY = y,
+        Message = "User or external input took over; foreground action aborted immediately without restoring focus or cursor.",
+        ElapsedMs = ms
+    };
 
     private static ActionResult FailInput(string action, IntPtr hwnd, string code, string? cause, string msg, long ms) => new()
     {
