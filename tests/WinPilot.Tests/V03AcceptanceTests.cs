@@ -5,6 +5,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using WinPilot.Core.Automation;
 using WinPilot.Core.Broker;
+using WinPilot.Core.Ipc;
 using WinPilot.Core.Models;
 using WinPilot.Core.Native;
 
@@ -1108,6 +1109,83 @@ internal static class V03AcceptanceTests
                     $"X12.pipeHandoff: old batch must fail without touching fg=41, success={oldResult.Success}, code={oldResult.ErrorCode}, fg={wins.ForegroundHwnd}, owner={liveSt?.ActiveLease?.AgentName}");
             }
         });
+
+        await runAsync("Round-3 P0-B Regressions: Post-acquire pipe drop fails closed (Y06-Y08) without local fallback", async () =>
+        {
+            // 1. HudClient.SupportsBrokerWindowActions is static on Enabled (NEVER flips false when pipe drops!)
+            using (var hudClient = new HudClient { Enabled = true })
+            {
+                assert(hudClient.SupportsBrokerWindowActions, "HudClient(Enabled=true) must keep SupportsBrokerWindowActions=true even when disconnected");
+                var droppedExec = hudClient.ExecuteForegroundThroughBroker(new BrokerRequest
+                {
+                    Type = "exec_input", BrokerInstanceId = "dead_inst", LeaseId = "dead_lease", InputAction = "focus"
+                }, 100);
+                assert(droppedExec == null, "Disconnected HudClient with prior LeaseId/BrokerInstanceId must fail closed immediately");
+            }
+            using (var headlessClient = new HudClient { Enabled = false })
+            {
+                assert(!headlessClient.SupportsBrokerWindowActions, "HudClient(Enabled=false) must report SupportsBrokerWindowActions=false");
+            }
+
+            // 2. Y06.dropControl, Y07.dropSnapshot, Y08.dropBatch — tested BOTH with SupportsBrokerWindowActions=true AND false (defense-in-depth)!
+            foreach (bool flipCapFalse in new[] { false, true })
+            {
+                foreach (var kind in new[] { "dropControl", "dropSnapshot", "dropBatch" })
+                {
+                    string dropPipe = $"WinPilot.Broker.Drop.{Guid.NewGuid():N}";
+                    using var b = new WinPilotBroker(new FakeOwnershipSource(), enableWatchdog: false);
+                    var localWins = new SimpleFocusWindowBackend();
+                    localWins.Add(41, 70, "Original", "A", fg: true);
+                    var wRev = localWins.Add(42, 71, "Review", "B", fg: false);
+                    if (kind == "dropSnapshot") wRev.IsMinimized = true;
+
+                    int restoreCalls = 0;
+                    var tracedLocal = new InterceptingWindowBackend(localWins, () => restoreCalls++);
+                    int brokerExecs = 0;
+                    using var srv = new BrokerPipeServer(b, (req, tok, _) =>
+                    {
+                        Interlocked.Increment(ref brokerExecs);
+                        return new ActionResult { Success = true, Action = req.InputAction ?? "focus" };
+                    }, pipeName: dropPipe);
+                    srv.Start();
+                    await Task.Delay(35);
+
+                    using var client = new BrokerClient(dropPipe) { AgentName = "BaiXu" };
+                    assert(client.TryEnsureConnected(1000), $"{kind}: connect");
+                    var hud = new BrokerBackedHud(b, client.SessionId!, "BaiXu", client, supportsBrokerWindowActions: true);
+                    hud.AfterAcquire = () =>
+                    {
+                        srv.Dispose();
+                        SpinWait.SpinUntil(() => b.BuildStatusSnapshot().ActiveLease == null, 1500);
+                        _ = client.Send(new BrokerRequest { Type = "heartbeat" }, 150);
+                        if (flipCapFalse) hud.MutableSupportsBrokerWindowActions = false;
+                    };
+
+                    var s = new PilotSession(tracedLocal, new NoopCapture(), new NoopUia(), new NoopInput(), hud);
+                    if (kind == "dropControl")
+                    {
+                        var r = s.WindowControl("focus", window: "Review");
+                        assert(!r.Success && localWins.FocusHistory.Count == 0 && brokerExecs == 0,
+                            $"Y06.dropControl (flip={flipCapFalse}): must fail closed with 0 local/broker calls, ok={r.Success}, local={localWins.FocusHistory.Count}, broker={brokerExecs}");
+                    }
+                    else if (kind == "dropSnapshot")
+                    {
+                        var sn = await s.SnapshotAsync(new SnapshotOptions { Window = "Review", IncludeUia = false, IncludeOcr = "never", IncludeScreenshot = true, Annotate = false });
+                        assert(!sn.Success && restoreCalls == 0 && brokerExecs == 0,
+                            $"Y07.dropSnapshot (flip={flipCapFalse}): must fail closed with 0 local/broker restores, ok={sn.Success}, local={restoreCalls}, broker={brokerExecs}");
+                    }
+                    else
+                    {
+                        var br = await s.ExecuteBatchAsync(
+                            [new BatchStep { Action = "click", X = 8, Y = 8, DelayAfterMs = 0 }],
+                            window: "Review", snapshotAfter: false,
+                            focusPolicy: new FocusPolicy { Scope = "batch", Restore = "if_safe", MaxLeaseMs = 3000 });
+                        assert(!br.Success && localWins.FocusHistory.Count == 0 && brokerExecs == 0,
+                            $"Y08.dropBatch (flip={flipCapFalse}): must fail closed with 0 local/broker focuses, ok={br.Success}, local={localWins.FocusHistory.Count}, broker={brokerExecs}");
+                    }
+                }
+            }
+        });
     }
 
     private sealed class InterceptingWindowBackend(SimpleFocusWindowBackend inner, Action onRestore) : IWindowBackend
@@ -1137,12 +1215,18 @@ internal static class V03AcceptanceTests
         public string? BrokerInstanceId => broker.InstanceId;
         public long LastKnownLeaseEpoch => broker.LeaseEpoch;
         public long LastKnownUserInputEpoch => broker.UserInputEpoch;
-        public bool SupportsBrokerWindowActions => supportsBrokerWindowActions;
+        public bool MutableSupportsBrokerWindowActions { get; set; } = supportsBrokerWindowActions;
+        public bool SupportsBrokerWindowActions => MutableSupportsBrokerWindowActions;
+        public Action? AfterAcquire { get; set; }
         public HudStatusResponse? GetStatus() => pipe != null ? pipe.Send(new BrokerRequest { Type = "get_status" })?.Status : broker.BuildStatusSnapshot();
         public HudStatusResponse? GetGuardStatus() => GetStatus();
         public HudStatusResponse? Send(HudCommand cmd, int timeoutMs = 300) => GetStatus();
         public BrokerResponse? AcquireDesktopLease(IntPtr h, int pid, string? proc, int ttlMs = 3000)
-            => pipe != null ? pipe.AcquireLease(h, pid, proc, ttlMs) : broker.AcquireDesktopLease(sessionId, broker.InstanceId, h, pid, proc, ttlMs);
+        {
+            var resp = pipe != null ? pipe.AcquireLease(h, pid, proc, ttlMs) : broker.AcquireDesktopLease(sessionId, broker.InstanceId, h, pid, proc, ttlMs);
+            AfterAcquire?.Invoke();
+            return resp;
+        }
         public void ReleaseDesktopLease(string? leaseId)
         {
             if (pipe != null) pipe.ReleaseLease(leaseId);

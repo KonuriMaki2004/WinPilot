@@ -69,7 +69,10 @@ public sealed class HudClient : IHudBackend, IDisposable
     public string? BrokerInstanceId => _broker.BrokerInstanceId;
     public long LastKnownLeaseEpoch => _broker.LastKnownLeaseEpoch;
     public long LastKnownUserInputEpoch => _broker.LastKnownUserInputEpoch;
-    public bool SupportsBrokerWindowActions => Enabled && _broker.IsConnected;
+    // Architectural capability determined solely by Enabled mode, NEVER transient pipe connection state:
+    // if a Broker pipe disconnects after AcquireDesktopLease, window actions MUST fail closed via Broker
+    // rather than silently falling back to uncoordinated local Win32 calls (P0-B: Y06/Y07/Y08).
+    public bool SupportsBrokerWindowActions => Enabled;
 
     public bool EnsureHudRunning()
     {
@@ -146,8 +149,15 @@ public sealed class HudClient : IHudBackend, IDisposable
         if (!Enabled && !_broker.IsConnected)
             return null;
 
-        if (!_broker.IsConnected && (!Enabled || !EnsureHudRunning()))
-            return null;
+        if (!_broker.IsConnected)
+        {
+            // A prior lease/token cannot survive a pipe disconnect (EOF already revoked it on Broker);
+            // fail closed immediately without trying to reconnect or spawn a new HUD instance.
+            if (!string.IsNullOrWhiteSpace(request.LeaseId) || !string.IsNullOrWhiteSpace(request.BrokerInstanceId))
+                return null;
+            if (!Enabled || !EnsureHudRunning())
+                return null;
+        }
 
         return _broker.ExecuteForegroundInput(request, timeoutMs);
     }

@@ -365,6 +365,23 @@ public partial class App : Application
             };
         }
 
+        // CRITICAL P0-A (Y03.stopAtRestore / Y04.takeoverAtRestore): Re-verify revocable Broker authority
+        // immediately before FocusWindow so emergency stop, user takeover, or expiry during the Win32
+        // foreground/liveness queries NEVER slips through into a focus switch.
+        if (abortCheck() is string preFocusAbort)
+        {
+            return new ActionResult
+            {
+                Success = false,
+                Action = "restore_focus",
+                Delivery = "blocked",
+                ErrorCode = preFocusAbort,
+                Retryable = false,
+                FocusRestored = false,
+                Message = $"Broker aborted conditional focus restore immediately before focus ({preFocusAbort})."
+            };
+        }
+
         bool ok = _brokerWindows.FocusWindow(restoreHwnd);
         return new ActionResult
         {

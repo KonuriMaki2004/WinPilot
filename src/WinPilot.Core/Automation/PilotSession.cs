@@ -217,6 +217,13 @@ public sealed class PilotSession
                         }
                         else
                         {
+                            if (Hud.Enabled && restoreToken != null &&
+                                TryGetLeaseInvalidationError(Hud.GetGuardStatus(), restoreToken, out string? rErrCode, out string? rErrMsg))
+                            {
+                                return SnapshotError(rErrCode!,
+                                    rErrMsg ?? $"Desktop lease lost before restoring minimized window '{targetWin.Title}'.",
+                                    sw.ElapsedMilliseconds);
+                            }
                             Windows.SetWindowState(targetWin.Hwnd, "restore");
                         }
                         await Task.Delay(180);
@@ -594,6 +601,23 @@ public sealed class PilotSession
         {
             if (op == "move_resize")
             {
+                if (Hud.Enabled && wcToken != null &&
+                    TryGetLeaseInvalidationError(Hud.GetGuardStatus(), wcToken, out string? mrErrCode, out string? mrErrMsg))
+                {
+                    var revoked = new ActionResult
+                    {
+                        Success = false,
+                        Action = "window_control:move_resize",
+                        Delivery = "blocked",
+                        ErrorCode = mrErrCode,
+                        Retryable = false,
+                        TargetHwndHex = binding.HwndHex,
+                        Message = mrErrMsg ?? "Desktop lease lost before window_control:move_resize.",
+                        ElapsedMs = sw.ElapsedMilliseconds
+                    };
+                    RecordActionAudit(revoked, binding);
+                    return revoked;
+                }
                 var cur = Windows.BuildWindowInfo(binding.Hwnd);
                 if (cur == null)
                     return Fail("window_control:move_resize", "window_closed", "Target window is no longer available.");
@@ -639,6 +663,23 @@ public sealed class PilotSession
             }
             else
             {
+                if (Hud.Enabled && wcToken != null &&
+                    TryGetLeaseInvalidationError(Hud.GetGuardStatus(), wcToken, out string? wcErrCode, out string? wcErrMsg))
+                {
+                    var revoked = new ActionResult
+                    {
+                        Success = false,
+                        Action = $"window_control:{op}",
+                        Delivery = "blocked",
+                        ErrorCode = wcErrCode,
+                        Retryable = false,
+                        TargetHwndHex = binding.HwndHex,
+                        Message = wcErrMsg ?? $"Desktop lease lost before window_control:{op}.",
+                        ElapsedMs = sw.ElapsedMilliseconds
+                    };
+                    RecordActionAudit(revoked, binding);
+                    return revoked;
+                }
                 success = Windows.SetWindowState(binding.Hwnd, op);
             }
         }
@@ -1206,7 +1247,17 @@ public sealed class PilotSession
                     }
                     else
                     {
-                        focusedOk = Windows.FocusWindow(pinnedBinding.Hwnd);
+                        if (Hud.Enabled && brokerToken != null &&
+                            TryGetLeaseInvalidationError(Hud.GetGuardStatus(), brokerToken, out string? initErrCode, out string? initErrMsg))
+                        {
+                            focusedOk = false;
+                            focusErrCode = initErrCode!;
+                            focusErrMsg = initErrMsg ?? focusErrMsg;
+                        }
+                        else
+                        {
+                            focusedOk = Windows.FocusWindow(pinnedBinding.Hwnd);
+                        }
                     }
 
                     if (!focusedOk)
@@ -1736,6 +1787,21 @@ public sealed class PilotSession
                     ErrorCode = brokerFocus.ErrorCode,
                     Retryable = brokerFocus.Retryable,
                     Message = brokerFocus.Message ?? (brokerFocus.Ok ? $"Focused window {binding.HwndHex} via Broker." : "Broker rejected focus.")
+                };
+            }
+
+            if (Hud.Enabled && focusToken != null && activeBatchToken == null &&
+                TryGetLeaseInvalidationError(Hud.GetGuardStatus(), focusToken, out string? postAcqErrCode, out string? postAcqErrMsg))
+            {
+                return new ActionResult
+                {
+                    Success = false,
+                    Action = "focus",
+                    Delivery = "blocked",
+                    ErrorCode = postAcqErrCode,
+                    Retryable = false,
+                    TargetHwndHex = binding.HwndHex,
+                    Message = postAcqErrMsg ?? "Desktop lease lost before focus."
                 };
             }
 
