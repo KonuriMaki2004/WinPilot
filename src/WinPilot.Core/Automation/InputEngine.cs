@@ -25,11 +25,38 @@ public sealed class InputEngine
         "alt+f4", "win+l", "ctrl+alt+del", "ctrl+alt+delete", "win+r"
     };
 
-    // Apps whose Chromium/DirectX/custom compositors typically ignore background PostMessage clicks
+    // Apps whose Chromium/DirectX/custom compositors typically ignore background PostMessage clicks/typing
     private static readonly HashSet<string> NeedsForegroundForRawClicks = new(StringComparer.OrdinalIgnoreCase)
     {
-        "chrome", "msedge", "firefox", "brave", "opera", "code", "electron", "wechat", "weixin", "qq", "discord", "slack", "feishu", "lark", "dingtalk"
+        "chrome", "msedge", "firefox", "brave", "opera", "code", "electron", "wechat", "weixin", "qq",
+        "discord", "slack", "feishu", "lark", "dingtalk", "lceda-pro", "cursor", "obsidian", "notion"
     };
+
+    /// <summary>
+    /// Detects Chromium/Electron/CEF/WebView2, Qt, UWP/WinUI, Firefox, and GPU/Game windows whose
+    /// raw mouse/keyboard handlers frequently swallow synthetic background PostMessage calls.
+    /// (UIA semantic patterns still execute in pure background Tier 1A first.)
+    /// </summary>
+    public static bool IsUnreliableForBackgroundPost(string? processName, string? windowClassName)
+    {
+        if (!string.IsNullOrWhiteSpace(processName) && NeedsForegroundForRawClicks.Contains(processName))
+            return true;
+
+        if (string.IsNullOrWhiteSpace(windowClassName))
+            return false;
+
+        return windowClassName.StartsWith("Chrome_WidgetWin_", StringComparison.OrdinalIgnoreCase)
+            || windowClassName.StartsWith("Qt", StringComparison.OrdinalIgnoreCase)
+            || windowClassName.Equals("MozillaWindowClass", StringComparison.OrdinalIgnoreCase)
+            || windowClassName.Equals("ApplicationFrameWindow", StringComparison.OrdinalIgnoreCase)
+            || windowClassName.Equals("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase)
+            || windowClassName.Contains("CefBrowserWindow", StringComparison.OrdinalIgnoreCase)
+            || windowClassName.Contains("WebView", StringComparison.OrdinalIgnoreCase)
+            || windowClassName.Contains("Tauri", StringComparison.OrdinalIgnoreCase)
+            || windowClassName.Equals("UnityWndClass", StringComparison.OrdinalIgnoreCase)
+            || windowClassName.Equals("UnrealWindow", StringComparison.OrdinalIgnoreCase)
+            || windowClassName.Equals("SDL_app", StringComparison.OrdinalIgnoreCase);
+    }
 
     public InputEngine(WindowManager windows, HudClient hud)
     {
@@ -59,9 +86,8 @@ public sealed class InputEngine
             ? ui.FormatClickCoords(screenX, screenY)
             : ui.FormatClickLabel(Truncate(label, 24));
 
-        _hud.NotifyAction(desc, strictBg ? "background" : mode, mon.Bounds, mon.DpiScale);
-        _hud.AnimateVirtualCursor(screenX, screenY, highlightRect);
-        _hud.PlayClickRipple(screenX, screenY, btn, highlightRect);
+        // Single non-blocking async HUD packet (updates status + virtual cursor + click ripple together!)
+        _hud.NotifyClickVisual(desc, strictBg ? "background" : mode, screenX, screenY, btn, highlightRect, mon.Bounds, mon.DpiScale);
 
         // Tier 1A: Pure background UIA semantic pattern (left click only, zero physical cursor movement)
         if (!forceFg && btn == "left" && uiaElement != null)
@@ -83,11 +109,12 @@ public sealed class InputEngine
         }
 
         // Tier 1B: Direct background Child-HWND PostMessage (zero physical cursor movement, zero focus steal!)
-        // Qt5/Qt6 uses alien widgets inside a single native HWND and ignores synthetic PostMessage double/right/raw clicks,
-        // so in 'auto' mode let Qt raw clicks fall through to Tier 2 atomic micro-takeover (save & instant cursor restore).
+        // Electron/Chromium (Chrome_WidgetWin_*), Qt5/Qt6, UWP, and WebView2 frequently swallow raw PostMessage clicks,
+        // so in 'auto' mode let them go straight to Tier 2 atomic micro-takeover (~40ms, restores cursor immediately)
+        // instead of returning a silent false-positive that wastes AI retry turns!
         string procName = targetHwnd != IntPtr.Zero ? (_windows.BuildWindowInfo(targetHwnd)?.ProcessName ?? "") : "";
-        bool isQtWindow = targetHwnd != IntPtr.Zero && Win32.GetWindowClass(targetHwnd).StartsWith("Qt", StringComparison.OrdinalIgnoreCase);
-        bool appSupportsPostClick = targetHwnd != IntPtr.Zero && !isQtWindow && !NeedsForegroundForRawClicks.Contains(procName);
+        string winClass = targetHwnd != IntPtr.Zero ? Win32.GetWindowClass(targetHwnd) : "";
+        bool appSupportsPostClick = targetHwnd != IntPtr.Zero && !IsUnreliableForBackgroundPost(procName, winClass);
 
         if (!forceFg && targetHwnd != IntPtr.Zero && (strictBg || appSupportsPostClick))
         {
@@ -154,10 +181,20 @@ public sealed class InputEngine
         bool forceFg = !backgroundOnlyLock && string.Equals(mode, "foreground", StringComparison.OrdinalIgnoreCase);
 
         var mon = targetHwnd != IntPtr.Zero ? DpiHelper.GetMonitorForWindow(targetHwnd) : DpiHelper.GetMonitorForPoint(0, 0);
-        _hud.NotifyAction(WinPilotStrings.Current.FormatTypeText(Truncate(text, 20)), strictBg ? "background" : mode, mon.Bounds, mon.DpiScale);
         if (targetRect.HasValue && !targetRect.Value.IsEmpty)
         {
-            _hud.AnimateVirtualCursor(targetRect.Value.CenterX, targetRect.Value.CenterY, targetRect);
+            _hud.NotifyCursorVisual(
+                WinPilotStrings.Current.FormatTypeText(Truncate(text, 20)),
+                strictBg ? "background" : mode,
+                targetRect.Value.CenterX,
+                targetRect.Value.CenterY,
+                targetRect,
+                mon.Bounds,
+                mon.DpiScale);
+        }
+        else
+        {
+            _hud.NotifyAction(WinPilotStrings.Current.FormatTypeText(Truncate(text, 20)), strictBg ? "background" : mode, mon.Bounds, mon.DpiScale);
         }
 
         // Tier 1A: Pure background UIA ValuePattern (no cursor move, no IME interference!)
@@ -177,9 +214,11 @@ public sealed class InputEngine
             }
         }
 
-        // Tier 1B: Background WM_CHAR directly to child HWND (works great for Notepad, Win32, WinForms)
+        // Tier 1B: Background WM_CHAR directly to child HWND (works great for Notepad, Win32, WinForms;
+        // skipped in 'auto' mode for Chrome_WidgetWin_*/Qt/UWP where WM_CHAR is silently dropped)
         string procName = targetHwnd != IntPtr.Zero ? (_windows.BuildWindowInfo(targetHwnd)?.ProcessName ?? "") : "";
-        if (!forceFg && targetHwnd != IntPtr.Zero && !clearFirst && (strictBg || !NeedsForegroundForRawClicks.Contains(procName)))
+        string winClass = targetHwnd != IntPtr.Zero ? Win32.GetWindowClass(targetHwnd) : "";
+        if (!forceFg && targetHwnd != IntPtr.Zero && !clearFirst && (strictBg || !IsUnreliableForBackgroundPost(procName, winClass)))
         {
             IntPtr child = targetRect.HasValue && !targetRect.Value.IsEmpty
                 ? Win32.FindDeepestChildAtScreenPoint(targetHwnd, targetRect.Value.CenterX, targetRect.Value.CenterY)
@@ -355,8 +394,7 @@ public sealed class InputEngine
         bool strictBg = backgroundOnlyLock || string.Equals(mode, "background", StringComparison.OrdinalIgnoreCase);
 
         var mon = DpiHelper.GetMonitorForPoint(screenX, screenY);
-        _hud.NotifyAction(WinPilotStrings.Current.FormatScroll(dir), strictBg ? "background" : mode, mon.Bounds, mon.DpiScale);
-        _hud.AnimateVirtualCursor(screenX, screenY);
+        _hud.NotifyCursorVisual(WinPilotStrings.Current.FormatScroll(dir), strictBg ? "background" : mode, screenX, screenY, null, mon.Bounds, mon.DpiScale);
 
         // Tier 1A: UIA ScrollPattern
         if (uiaElement != null && TryUiaScroll(uiaElement, dir, steps))
@@ -461,8 +499,7 @@ public sealed class InputEngine
         }
 
         var mon = DpiHelper.GetMonitorForPoint(fromX, fromY);
-        _hud.NotifyAction(WinPilotStrings.Current.FormatDrag(fromX, fromY, toX, toY), mode, mon.Bounds, mon.DpiScale);
-        _hud.AnimateVirtualCursor(fromX, fromY);
+        _hud.NotifyCursorVisual(WinPilotStrings.Current.FormatDrag(fromX, fromY, toX, toY), mode, fromX, fromY, null, mon.Bounds, mon.DpiScale);
 
         Win32.GetCursorPos(out var saved);
         if (targetHwnd != IntPtr.Zero)

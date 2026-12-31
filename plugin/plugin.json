@@ -1,7 +1,7 @@
 {
   "name": "winpilot",
   "displayName": "WinPilot",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Native Windows Computer Use engine with translucent Glass HUD (20 languages, auto-follows Antigravity display language), independent Virtual AI Cursor, Windows.Graphics.Capture (WGC) GPU capture, UIA + Windows OCR Set-of-Mark snapshots, 1:1 region zoom, and batch actions.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

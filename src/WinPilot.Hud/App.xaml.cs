@@ -336,14 +336,18 @@ public partial class App : Application
 
             case "cursor_move":
                 _lastActivityUtc = DateTime.UtcNow;
+                ApplyOptionalActionMeta(cmd);
                 if (!_visible) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                else if (!string.IsNullOrWhiteSpace(cmd.ActionText) || !string.IsNullOrWhiteSpace(cmd.ModeLabel)) RefreshUi();
                 if (cmd.X.HasValue && cmd.Y.HasValue)
                     _borderWindow?.MoveVirtualCursor(cmd.X.Value, cmd.Y.Value, cmd.HighlightRect);
                 break;
 
             case "click_ripple":
                 _lastActivityUtc = DateTime.UtcNow;
+                ApplyOptionalActionMeta(cmd);
                 if (!_visible) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                else if (!string.IsNullOrWhiteSpace(cmd.ActionText) || !string.IsNullOrWhiteSpace(cmd.ModeLabel)) RefreshUi();
                 if (cmd.X.HasValue && cmd.Y.HasValue)
                 {
                     _borderWindow?.PlayClickRipple(cmd.X.Value, cmd.Y.Value, cmd.Button ?? "left");
@@ -387,6 +391,19 @@ public partial class App : Application
         }
 
         return BuildStatus();
+    }
+
+    private void ApplyOptionalActionMeta(HudCommand cmd)
+    {
+        if (!string.IsNullOrWhiteSpace(cmd.ActionText))
+        {
+            _actionText = cmd.ActionText;
+            _hasCustomActionText = true;
+        }
+        if (!string.IsNullOrWhiteSpace(cmd.ModeLabel))
+            _modeLabel = cmd.ModeLabel;
+        if (cmd.BackgroundOnlyLock.HasValue)
+            _bgOnlyLock = cmd.BackgroundOnlyLock.Value;
     }
 
     private void ShowHud(RectBox? bounds = null, double? dpiScale = null)

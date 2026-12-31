@@ -307,6 +307,30 @@ internal static class Program
             }
         });
 
+        Run("InputEngine detects Electron/CEF/Qt/UWP windows as unreliable for raw PostMessage while keeping classic Win32 fast", () =>
+        {
+            Assert(InputEngine.IsUnreliableForBackgroundPost("lceda-pro", "Chrome_WidgetWin_1"), "JLCEDA Chrome_WidgetWin_1 must bypass raw PostMessage in auto mode");
+            Assert(InputEngine.IsUnreliableForBackgroundPost("CustomApp", "Chrome_WidgetWin_1"), "Any Electron app by className must be detected");
+            Assert(InputEngine.IsUnreliableForBackgroundPost("APMLogViewer", "Qt6120QWindowIcon"), "Qt6 window must be detected");
+            Assert(InputEngine.IsUnreliableForBackgroundPost("ApplicationFrameHost", "ApplicationFrameWindow"), "UWP ApplicationFrameWindow must be detected");
+            Assert(!InputEngine.IsUnreliableForBackgroundPost("notepad", "Notepad"), "Classic Win32 Notepad remains eligible for background PostMessage");
+        });
+
+        Run("UiaInspector container pruning skips leaves, named buttons, and offscreen/out-of-viewport subtrees", () =>
+        {
+            var cap = new RectBox(0, 0, 1920, 1032);
+            var inView = new RectBox(400, 200, 120, 32);
+            var outView = new RectBox(2400, 200, 120, 32);
+
+            Assert(!UiaInspector.ShouldExpandContainer("Text", "顶层", false, inView, cap, 8, 24, true), "Leaf Text must not expand");
+            Assert(!UiaInspector.ShouldExpandContainer("Button", "同步并检查", false, inView, cap, 10, 24, true), "Named Button must not expand inner spans");
+            Assert(UiaInspector.ShouldExpandContainer("Button", "", false, inView, cap, 10, 24, true), "Unnamed icon Button may expand");
+            Assert(!UiaInspector.ShouldExpandContainer("Pane", "", true, inView, cap, 8, 24, true), "Deep offscreen Pane must be pruned");
+            Assert(!UiaInspector.ShouldExpandContainer("Group", "", false, outView, cap, 6, 24, true), "Out-of-viewport container must be pruned");
+            Assert(UiaInspector.ShouldExpandContainer("Document", "", false, cap, cap, 9, 24, true), "Visible Document container must expand");
+            Assert(UiaInspector.ShouldExpandContainer("Pane", "", true, null, cap, 2, 24, true), "Shallow Chromium wrapper depth<=3 must still expand");
+        });
+
         Console.WriteLine($"\nWinPilot.Tests Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
     }

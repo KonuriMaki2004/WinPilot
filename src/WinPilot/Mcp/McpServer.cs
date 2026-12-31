@@ -109,7 +109,7 @@ public sealed class McpServer
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "winpilot",
-                ["version"] = "0.2.1"
+                ["version"] = "0.2.2"
             }
         };
     }

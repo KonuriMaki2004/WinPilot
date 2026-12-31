@@ -1,7 +1,36 @@
+using System.Collections.Concurrent;
+
 namespace WinPilot.Core.Native;
 
+/// <summary>
+/// Persistent STA worker thread for WPF RenderTargetBitmap, Clipboard, and UIA COM calls.
+/// Eliminates per-call OS thread creation and WPF/DirectWrite thread initialization overhead.
+/// </summary>
 public static class StaRunner
 {
+    private static readonly BlockingCollection<Action> Queue = new();
+    private static readonly Thread WorkerThread;
+
+    static StaRunner()
+    {
+        WorkerThread = new Thread(PumpLoop)
+        {
+            IsBackground = true,
+            Name = "WinPilot.StaWorker"
+        };
+        WorkerThread.SetApartmentState(ApartmentState.STA);
+        WorkerThread.Start();
+    }
+
+    private static void PumpLoop()
+    {
+        foreach (var work in Queue.GetConsumingEnumerable())
+        {
+            try { work(); }
+            catch { }
+        }
+    }
+
     public static T Run<T>(Func<T> func)
     {
         if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
@@ -11,7 +40,9 @@ public static class StaRunner
 
         T? result = default;
         Exception? captured = null;
-        var thread = new Thread(() =>
+        using var done = new ManualResetEventSlim(false);
+
+        Queue.Add(() =>
         {
             try
             {
@@ -21,12 +52,13 @@ public static class StaRunner
             {
                 captured = ex;
             }
+            finally
+            {
+                done.Set();
+            }
         });
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.IsBackground = true;
-        thread.Start();
-        thread.Join();
 
+        done.Wait();
         if (captured != null) throw new AggregateException("STA operation failed.", captured);
         return result!;
     }

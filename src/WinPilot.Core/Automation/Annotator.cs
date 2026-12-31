@@ -20,6 +20,24 @@ public sealed class RenderedImage
 
 public sealed class Annotator
 {
+    private static readonly Pen GridPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromArgb(45, 130, 180, 255))), 1.0));
+    private static readonly Brush TickBg = Freeze(new SolidColorBrush(Color.FromArgb(165, 16, 18, 28)));
+    private static readonly Brush TickFg = Freeze(new SolidColorBrush(Color.FromArgb(230, 210, 230, 255)));
+    private static readonly Typeface RulerTypeface = new(new FontFamily("Consolas, Segoe UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+
+    private static readonly Pen UiaPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromArgb(215, 66, 165, 245))), 1.5));
+    private static readonly Brush UiaTagBg = Freeze(new SolidColorBrush(Color.FromArgb(230, 24, 90, 219)));
+    private static readonly Pen OcrPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromArgb(215, 255, 167, 38))), 1.5));
+    private static readonly Brush OcrTagBg = Freeze(new SolidColorBrush(Color.FromArgb(230, 216, 104, 16)));
+    private static readonly Pen DisabledPen = Freeze(new Pen(Freeze(new SolidColorBrush(Color.FromArgb(140, 150, 150, 160))), 1.0));
+    private static readonly Typeface TagTypeface = new(new FontFamily("Consolas, Segoe UI"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+
+    private static T Freeze<T>(T obj) where T : Freezable
+    {
+        if (obj.CanFreeze) obj.Freeze();
+        return obj;
+    }
+
     public RenderedImage Render(
         CaptureFrame frame,
         IReadOnlyList<UiElementInfo> elements,
@@ -97,56 +115,34 @@ public sealed class Annotator
     private static void DrawCoordinateRuler(DrawingContext dc, int width, int height)
     {
         int step = Math.Max(width, height) >= 1000 ? 200 : 100;
-        var gridPen = new Pen(new SolidColorBrush(Color.FromArgb(45, 130, 180, 255)), 1.0);
-        gridPen.Freeze();
-
-        var tickBg = new SolidColorBrush(Color.FromArgb(165, 16, 18, 28));
-        tickBg.Freeze();
-        var tickFg = new SolidColorBrush(Color.FromArgb(230, 210, 230, 255));
-        tickFg.Freeze();
-        var typeface = new Typeface(new FontFamily("Consolas, Segoe UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
 
         for (int x = step; x < width; x += step)
         {
-            dc.DrawLine(gridPen, new Point(x, 0), new Point(x, height));
+            dc.DrawLine(GridPen, new Point(x, 0), new Point(x, height));
             var ft = new FormattedText(x.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture,
-                FlowDirection.LeftToRight, typeface, 10, tickFg, 1.0);
+                FlowDirection.LeftToRight, RulerTypeface, 10, TickFg, 1.0);
             var pill = new Rect(x + 2, 2, ft.Width + 6, ft.Height + 2);
-            dc.DrawRoundedRectangle(tickBg, null, pill, 3, 3);
+            dc.DrawRoundedRectangle(TickBg, null, pill, 3, 3);
             dc.DrawText(ft, new Point(x + 5, 3));
         }
 
         for (int y = step; y < height; y += step)
         {
-            dc.DrawLine(gridPen, new Point(0, y), new Point(width, y));
+            dc.DrawLine(GridPen, new Point(0, y), new Point(width, y));
             var ft = new FormattedText(y.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture,
-                FlowDirection.LeftToRight, typeface, 10, tickFg, 1.0);
+                FlowDirection.LeftToRight, RulerTypeface, 10, TickFg, 1.0);
             var pill = new Rect(2, y + 2, ft.Width + 6, ft.Height + 2);
-            dc.DrawRoundedRectangle(tickBg, null, pill, 3, 3);
+            dc.DrawRoundedRectangle(TickBg, null, pill, 3, 3);
             dc.DrawText(ft, new Point(5, y + 3));
         }
     }
 
     private static void DrawElementMarks(DrawingContext dc, IReadOnlyList<UiElementInfo> elements, int dstW, int dstH, double scale)
     {
-        var uiaPen = new Pen(new SolidColorBrush(Color.FromArgb(215, 66, 165, 245)), 1.5);
-        uiaPen.Freeze();
-        var uiaTagBg = new SolidColorBrush(Color.FromArgb(230, 24, 90, 219));
-        uiaTagBg.Freeze();
-
-        var ocrPen = new Pen(new SolidColorBrush(Color.FromArgb(215, 255, 167, 38)), 1.5);
-        ocrPen.Freeze();
-        var ocrTagBg = new SolidColorBrush(Color.FromArgb(230, 216, 104, 16));
-        ocrTagBg.Freeze();
-
-        var disabledPen = new Pen(new SolidColorBrush(Color.FromArgb(140, 150, 150, 160)), 1.0);
-        disabledPen.Freeze();
-
         var tagFg = Brushes.White;
-        var typeface = new Typeface(new FontFamily("Consolas, Segoe UI"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
 
         // Track drawn tag pills to reduce label collisions
-        var usedTagRects = new List<Rect>();
+        var usedTagRects = new List<Rect>(elements.Count);
 
         foreach (var el in elements)
         {
@@ -166,13 +162,13 @@ public sealed class Annotator
                 Math.Min(h, dstH - Math.Clamp(y, 0, dstH - 1)));
 
             bool isOcr = el.Source == "ocr";
-            Pen pen = !el.IsEnabled ? disabledPen : (isOcr ? ocrPen : uiaPen);
-            Brush bg = isOcr ? ocrTagBg : uiaTagBg;
+            Pen pen = !el.IsEnabled ? DisabledPen : (isOcr ? OcrPen : UiaPen);
+            Brush bg = isOcr ? OcrTagBg : UiaTagBg;
 
             dc.DrawRoundedRectangle(null, pen, box, 2, 2);
 
             var ft = new FormattedText(el.RefId, CultureInfo.InvariantCulture,
-                FlowDirection.LeftToRight, typeface, 10, tagFg, 1.0);
+                FlowDirection.LeftToRight, TagTypeface, 10, tagFg, 1.0);
 
             double tagW = ft.Width + 6;
             double tagH = ft.Height + 2;

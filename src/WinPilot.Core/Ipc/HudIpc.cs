@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
@@ -22,6 +23,10 @@ public sealed class HudClient
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     };
 
+    private readonly ConcurrentQueue<HudCommand> _asyncQueue = new();
+    private readonly SemaphoreSlim _asyncSignal = new(0);
+    private volatile bool _workerStarted;
+    private volatile bool _hudKnownAlive;
     private bool _launchAttempted;
 
     public string AgentName { get; set; } = Environment.GetEnvironmentVariable("WINPILOT_AGENT_NAME") ?? "Gemini";
@@ -31,7 +36,11 @@ public sealed class HudClient
     public bool EnsureHudRunning()
     {
         if (!Enabled) return false;
-        if (TrySend(new HudCommand { Type = "get_status" }, 120) != null) return true;
+        if (TrySend(new HudCommand { Type = "get_status" }, 90) != null)
+        {
+            _hudKnownAlive = true;
+            return true;
+        }
 
         if (_launchAttempted) return false;
         _launchAttempted = true;
@@ -55,9 +64,10 @@ public sealed class HudClient
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < 2500)
             {
-                Thread.Sleep(100);
-                if (TrySend(new HudCommand { Type = "get_status" }, 200) != null)
+                Thread.Sleep(80);
+                if (TrySend(new HudCommand { Type = "get_status" }, 150) != null)
                 {
+                    _hudKnownAlive = true;
                     return true;
                 }
             }
@@ -83,7 +93,11 @@ public sealed class HudClient
                 LanguageSource = loc.Source
             };
         }
-        return TrySend(new HudCommand { Type = "get_status" }, 250);
+
+        // Fast timeout so GetStatus never drags clicks/actions if HUD is absent
+        var resp = TrySend(new HudCommand { Type = "get_status" }, _hudKnownAlive ? 150 : 60);
+        if (resp != null) _hudKnownAlive = true;
+        return resp;
     }
 
     public HudStatusResponse? Send(HudCommand cmd, int timeoutMs = 300)
@@ -92,8 +106,15 @@ public sealed class HudClient
         if (string.IsNullOrEmpty(cmd.AgentName)) cmd.AgentName = AgentName;
         if (string.IsNullOrEmpty(cmd.Language) && !string.IsNullOrWhiteSpace(LanguageOverride))
             cmd.Language = LanguageOverride;
+
         var resp = TrySend(cmd, timeoutMs);
-        if (resp == null && cmd.Type != "shutdown" && cmd.Type != "hide")
+        if (resp != null)
+        {
+            _hudKnownAlive = true;
+            return resp;
+        }
+
+        if (cmd.Type != "shutdown" && cmd.Type != "hide")
         {
             if (EnsureHudRunning())
             {
@@ -103,9 +124,29 @@ public sealed class HudClient
         return resp;
     }
 
+    /// <summary>
+    /// Enqueues a non-blocking visual HUD update on a dedicated single-consumer background worker
+    /// so HUD pipe IPC and cold-start never add latency to snapshots, clicks, or typing.
+    /// </summary>
+    public void SendAsyncFireAndForget(HudCommand cmd)
+    {
+        if (!Enabled) return;
+        if (string.IsNullOrEmpty(cmd.AgentName)) cmd.AgentName = AgentName;
+        if (string.IsNullOrEmpty(cmd.Language) && !string.IsNullOrWhiteSpace(LanguageOverride))
+            cmd.Language = LanguageOverride;
+
+        // Keep queue bounded so stale animations never pile up
+        while (_asyncQueue.Count >= 8)
+            _asyncQueue.TryDequeue(out _);
+
+        _asyncQueue.Enqueue(cmd);
+        EnsureWorkerRunning();
+        _asyncSignal.Release();
+    }
+
     public void NotifyAction(string actionText, string modeLabel, RectBox? monitorBounds = null, double? dpiScale = null)
     {
-        Send(new HudCommand
+        SendAsyncFireAndForget(new HudCommand
         {
             Type = "status_update",
             AgentName = AgentName,
@@ -113,24 +154,72 @@ public sealed class HudClient
             ModeLabel = modeLabel,
             MonitorBounds = monitorBounds,
             MonitorDpiScale = dpiScale
-        }, 250);
+        });
+    }
+
+    public void NotifyCursorVisual(
+        string actionText,
+        string modeLabel,
+        int screenX,
+        int screenY,
+        RectBox? highlight = null,
+        RectBox? monitorBounds = null,
+        double? dpiScale = null)
+    {
+        SendAsyncFireAndForget(new HudCommand
+        {
+            Type = "cursor_move",
+            AgentName = AgentName,
+            ActionText = actionText,
+            ModeLabel = modeLabel,
+            X = screenX,
+            Y = screenY,
+            HighlightRect = highlight,
+            MonitorBounds = monitorBounds,
+            MonitorDpiScale = dpiScale
+        });
+    }
+
+    public void NotifyClickVisual(
+        string actionText,
+        string modeLabel,
+        int screenX,
+        int screenY,
+        string button = "left",
+        RectBox? highlight = null,
+        RectBox? monitorBounds = null,
+        double? dpiScale = null)
+    {
+        SendAsyncFireAndForget(new HudCommand
+        {
+            Type = "click_ripple",
+            AgentName = AgentName,
+            ActionText = actionText,
+            ModeLabel = modeLabel,
+            X = screenX,
+            Y = screenY,
+            Button = button,
+            HighlightRect = highlight,
+            MonitorBounds = monitorBounds,
+            MonitorDpiScale = dpiScale
+        });
     }
 
     public void AnimateVirtualCursor(int screenX, int screenY, RectBox? highlight = null)
     {
-        Send(new HudCommand
+        SendAsyncFireAndForget(new HudCommand
         {
             Type = "cursor_move",
             AgentName = AgentName,
             X = screenX,
             Y = screenY,
             HighlightRect = highlight
-        }, 200);
+        });
     }
 
     public void PlayClickRipple(int screenX, int screenY, string button = "left", RectBox? highlight = null)
     {
-        Send(new HudCommand
+        SendAsyncFireAndForget(new HudCommand
         {
             Type = "click_ripple",
             AgentName = AgentName,
@@ -138,14 +227,49 @@ public sealed class HudClient
             Y = screenY,
             Button = button,
             HighlightRect = highlight
-        }, 200);
+        });
+    }
+
+    private void EnsureWorkerRunning()
+    {
+        if (_workerStarted) return;
+        lock (_asyncSignal)
+        {
+            if (_workerStarted) return;
+            _workerStarted = true;
+            var t = new Thread(RunAsyncWorker)
+            {
+                IsBackground = true,
+                Name = "WinPilot.HudDispatch"
+            };
+            t.Start();
+        }
+    }
+
+    private void RunAsyncWorker()
+    {
+        while (true)
+        {
+            try
+            {
+                _asyncSignal.Wait();
+                while (_asyncQueue.TryDequeue(out var cmd))
+                {
+                    Send(cmd, 180);
+                }
+            }
+            catch
+            {
+                // Best-effort HUD visual dispatch; never crash host process
+            }
+        }
     }
 
     private static HudStatusResponse? TrySend(HudCommand cmd, int timeoutMs)
     {
         try
         {
-            using var cts = new CancellationTokenSource(Math.Max(100, timeoutMs));
+            using var cts = new CancellationTokenSource(Math.Max(50, timeoutMs));
             using var pipe = new NamedPipeClientStream(".", HudIpcConstants.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
             pipe.ConnectAsync(cts.Token).GetAwaiter().GetResult();
 

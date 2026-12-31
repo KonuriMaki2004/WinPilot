@@ -62,22 +62,13 @@ public sealed class PilotSession
     {
         var sw = Stopwatch.StartNew();
         WindowInfoModel? targetWin = null;
-        CaptureFrame frame;
+        bool wantCrop = options.CropWidth.HasValue && options.CropHeight.HasValue &&
+                        options.CropWidth.Value > 0 && options.CropHeight.Value > 0;
 
-        if (options.FullScreen || options.MonitorIndex.HasValue)
-        {
-            frame = Capture.CaptureMonitor(options.MonitorIndex);
-            _activeTargetHwnd = IntPtr.Zero;
-        }
-        else
+        if (!options.FullScreen && !options.MonitorIndex.HasValue)
         {
             targetWin = Windows.ResolveWindow(options.Window);
-            if (targetWin == null)
-            {
-                frame = Capture.CaptureMonitor(null);
-                _activeTargetHwnd = IntPtr.Zero;
-            }
-            else
+            if (targetWin != null)
             {
                 if (targetWin.IsMinimized)
                 {
@@ -86,57 +77,114 @@ public sealed class PilotSession
                     targetWin = Windows.BuildWindowInfo(targetWin.Hwnd) ?? targetWin;
                 }
                 _activeTargetHwnd = targetWin.Hwnd;
-                frame = Capture.CaptureWindow(targetWin.Hwnd, options.CaptureMethod, targetWin.ProcessName);
             }
+            else
+            {
+                _activeTargetHwnd = IntPtr.Zero;
+            }
+        }
+        else
+        {
+            _activeTargetHwnd = IntPtr.Zero;
         }
 
         RectBox? fullWindowBoundsAtCapture = targetWin?.Bounds;
+        bool ocrAlways = string.Equals(options.IncludeOcr, "always", StringComparison.OrdinalIgnoreCase);
+        bool ocrAuto = string.Equals(options.IncludeOcr, "auto", StringComparison.OrdinalIgnoreCase);
+        bool needPixelsUpfront = options.IncludeScreenshot || wantCrop || ocrAlways || targetWin == null;
+
+        // Fire non-blocking HUD action banner immediately (0ms wait!)
+        var ui = WinPilotStrings.Current;
+        var mon = targetWin != null
+            ? DpiHelper.GetMonitorForWindow(targetWin.Hwnd)
+            : DpiHelper.GetMonitorForPoint(0, 0);
+        string titleLabel = targetWin != null
+            ? (wantCrop
+                ? ui.FormatObserveRegion(Truncate(targetWin.Title, 18))
+                : ui.FormatObserveWindow(Truncate(targetWin.Title, 22)))
+            : ui.ActionObserveDesktop;
+        Hud.NotifyAction(titleLabel, _defaultMode, mon.Bounds, mon.DpiScale);
+
+        CaptureFrame? frame = null;
+        UiaWalkResult? uiaWalk = null;
+
+        // Run Screen Capture & UIA Walk IN PARALLEL when both are needed!
+        // When IncludeScreenshot=false and UIA-only is requested, skip CaptureWindow completely (zero GPU/PrintWindow overhead).
+        if (needPixelsUpfront && options.IncludeUia && targetWin != null)
+        {
+            var win = targetWin;
+            var capTask = Task.Run(() => Capture.CaptureWindow(win.Hwnd, options.CaptureMethod, win.ProcessName));
+            var uiaTask = Task.Run(() => Uia.InspectWindow(win.Hwnd, win.Bounds, options.MaxElements, options.MaxDepth, options.Query));
+            await Task.WhenAll(capTask, uiaTask);
+            frame = capTask.Result;
+            uiaWalk = uiaTask.Result;
+        }
+        else
+        {
+            if (needPixelsUpfront)
+            {
+                frame = targetWin != null
+                    ? Capture.CaptureWindow(targetWin.Hwnd, options.CaptureMethod, targetWin.ProcessName)
+                    : Capture.CaptureMonitor(options.MonitorIndex);
+            }
+            if (options.IncludeUia && targetWin != null)
+            {
+                var uiaBounds = frame?.BoundsScreen ?? targetWin.Bounds;
+                uiaWalk = Uia.InspectWindow(targetWin.Hwnd, uiaBounds, options.MaxElements, options.MaxDepth, options.Query);
+            }
+        }
 
         // Optional 1:1 region zoom crop (maps coords from SourceSnapshotId / previous snapshot if provided)
         bool isCropped = false;
-        if (options.CropWidth.HasValue && options.CropHeight.HasValue &&
-            options.CropWidth.Value > 0 && options.CropHeight.Value > 0)
+        if (wantCrop && frame != null)
         {
             var localCrop = ResolveCropRect(options, frame);
             frame = ScreenCapture.CropFrame(frame, localCrop);
             isCropped = true;
         }
 
-        // Update HUD cleanly (invisible to capture!)
-        var mon = targetWin != null
-            ? DpiHelper.GetMonitorForWindow(targetWin.Hwnd)
-            : DpiHelper.GetMonitorForPoint(frame.BoundsScreen.CenterX, frame.BoundsScreen.CenterY);
-        var ui = WinPilotStrings.Current;
-        string titleLabel = targetWin != null
-            ? (isCropped
-                ? ui.FormatObserveRegion(Truncate(targetWin.Title, 18))
-                : ui.FormatObserveWindow(Truncate(targetWin.Title, 22)))
-            : ui.ActionObserveDesktop;
-        Hud.NotifyAction(titleLabel, _defaultMode, mon.Bounds, mon.DpiScale);
+        RectBox effectiveBounds = frame?.BoundsScreen ?? targetWin?.Bounds ?? DpiHelper.GetVirtualScreenBounds();
 
         var combinedElements = new List<UiElementInfo>();
         var liveUia = new Dictionary<string, AutomationElement>(StringComparer.OrdinalIgnoreCase);
 
-        if (options.IncludeUia && targetWin != null)
+        if (uiaWalk != null)
         {
-            var uiaWalk = Uia.InspectWindow(
-                targetWin.Hwnd,
-                frame.BoundsScreen,
-                options.MaxElements,
-                options.MaxDepth,
-                options.Query);
-            combinedElements.AddRange(uiaWalk.Elements);
-            foreach (var kv in uiaWalk.LiveElements) liveUia[kv.Key] = kv.Value;
+            foreach (var el in uiaWalk.Elements)
+            {
+                if (isCropped)
+                {
+                    bool insideCrop = el.BoundsScreen.Right >= effectiveBounds.X
+                        && el.BoundsScreen.X <= effectiveBounds.Right
+                        && el.BoundsScreen.Bottom >= effectiveBounds.Y
+                        && el.BoundsScreen.Y <= effectiveBounds.Bottom;
+                    if (!insideCrop) continue;
+                }
+
+                // Keep BoundsLocal tightly aligned with effectiveBounds (e.g. after crop or slight DWM frame adjustment)
+                el.BoundsLocal = new RectBox(
+                    el.BoundsScreen.X - effectiveBounds.X,
+                    el.BoundsScreen.Y - effectiveBounds.Y,
+                    el.BoundsScreen.Width,
+                    el.BoundsScreen.Height);
+                combinedElements.Add(el);
+                if (uiaWalk.LiveElements.TryGetValue(el.RefId, out var live))
+                    liveUia[el.RefId] = live;
+            }
         }
 
         int interactiveUiaCount = combinedElements.Count(e => e.IsInteractive);
-        bool runOcr = string.Equals(options.IncludeOcr, "always", StringComparison.OrdinalIgnoreCase)
-            || (string.Equals(options.IncludeOcr, "auto", StringComparison.OrdinalIgnoreCase) && interactiveUiaCount < 8);
+        bool runOcr = ocrAlways || (ocrAuto && interactiveUiaCount < 8);
 
         bool ocrUsed = false;
         string? ocrNote = null;
         if (runOcr)
         {
+            // Lazy capture only if UIA-only mode actually needed OCR fallback
+            frame ??= targetWin != null
+                ? Capture.CaptureWindow(targetWin.Hwnd, options.CaptureMethod, targetWin.ProcessName)
+                : Capture.CaptureMonitor(options.MonitorIndex);
+
             var (ocrElements, note) = await Ocr.RecognizeAsync(frame, combinedElements, 60, options.Query);
             combinedElements.AddRange(ocrElements);
             ocrUsed = ocrElements.Count > 0;
@@ -145,13 +193,13 @@ public sealed class PilotSession
 
         byte[]? imageBytes = null;
         string? mimeType = null;
-        int imgW = frame.RawWidth;
-        int imgH = frame.RawHeight;
+        int imgW = frame?.RawWidth ?? effectiveBounds.Width;
+        int imgH = frame?.RawHeight ?? effectiveBounds.Height;
         double scaleX = 1.0;
         double scaleY = 1.0;
         string? savedPath = null;
 
-        if (options.IncludeScreenshot)
+        if (options.IncludeScreenshot && frame != null)
         {
             var rendered = Annotator.Render(
                 frame,
@@ -182,10 +230,10 @@ public sealed class PilotSession
         {
             SnapshotId = $"snap_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}",
             TimestampUtc = DateTime.UtcNow,
-            CaptureMethod = frame.Method,
+            CaptureMethod = frame?.Method ?? "none",
             TargetWindow = targetWin,
             TargetWindowBoundsAtCapture = fullWindowBoundsAtCapture,
-            CaptureBoundsScreen = frame.BoundsScreen,
+            CaptureBoundsScreen = effectiveBounds,
             IsCropped = isCropped,
             ImageWidth = imgW,
             ImageHeight = imgH,
