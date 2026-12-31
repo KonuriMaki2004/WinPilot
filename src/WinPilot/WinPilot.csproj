@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>winpilot</AssemblyName>
+    <ApplicationManifest>..\WinPilot.Hud\app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\WinPilot.Core\WinPilot.Core.csproj" />
+    <ProjectReference Include="..\WinPilot.Hud\WinPilot.Hud.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+  <!-- Copy WinPilot.Hud binaries alongside winpilot.exe so auto-launch always finds it -->
+  <Target Name="CopyHudSidecar" AfterTargets="Build">
+    <ItemGroup>
+      <HudFiles Include="..\WinPilot.Hud\bin\$(Configuration)\$(TargetFramework)\WinPilot.Hud.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(HudFiles)" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

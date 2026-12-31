@@ -1,0 +1,74 @@
+---
+name: winpilot
+description: >-
+  Native Windows Computer Use engine with live translucent Glass HUD ("Gemini 正在使用你的电脑"),
+  glowing monitor aura, independent Virtual AI Cursor, UIA + Windows OCR Set-of-Mark snapshots,
+  and batch actions via MCP (`winpilot_*`) or CLI (`winpilot.exe`). Use whenever you need to
+  observe or control native Windows desktop apps, Electron apps, dialogs, or custom GUI windows.
+---
+
+# WinPilot — Windows Computer Use Skill
+
+Use **WinPilot** to inspect and operate Windows desktop applications reliably without fighting the user's physical mouse. Prefer programmatic paths (shell, filesystem, git, APIs, browser subagent for web pages) when sufficient; use WinPilot whenever real Windows GUI control is needed.
+
+## Core Loop
+
+1. **Discover windows** (when target HWND/process is unknown):
+   - MCP: `winpilot_list_windows`
+   - CLI: `winpilot windows`
+2. **Observe with Set-of-Mark + Coordinate Ruler + WGC GPU Capture**:
+   - MCP: `winpilot_snapshot(window="Notepad")` — returns native image + token-lean UTF-8 element list (`e*` UIA controls; `o*` Windows OCR text).
+   - For ultra-fast UIA-only reads (~70ms, 0 image tokens), pass `includeScreenshot: false`.
+   - For occluded 3D / DirectX / OpenGL / Unity / VRChat windows, `captureMethod: "auto"` automatically upgrades blank `PrintWindow` frames to native **`Windows.Graphics.Capture` (WGC)** (or pass `captureMethod: "wgc"` explicitly).
+   - For dense toolbars or tiny icons, pass `cropX`, `cropY`, `cropWidth`, `cropHeight` (+ optional `sourceSnapshotId`) to get a crisp **1:1 zoomed region snapshot** with exact coordinate auto-mapping.
+   - Multi-window workflows: pass `snapshotId` into `winpilot_click` / `winpilot_type` / `winpilot_batch` (last 6 snapshots cached; window drags are auto-compensated and resizes are safely caught).
+3. **Act with minimal round-trips**:
+   - Prefer `refId` (`"e4"`, `"o2"`) over raw coordinates.
+   - When clicking unlabeled icons or canvas elements, read `(x, y)` directly from the screenshot's edge coordinate ruler — `coordSpace: "snapshot"` (the default) automatically maps snapshot pixels to physical multi-monitor DPI coordinates.
+   - Chain predictable steps (`click` -> `type` -> `hotkey` -> `wait`) using **`winpilot_batch`** so 4–5 UI actions execute in one tool turn.
+4. **Wait smartly, never blind-sleep**:
+   - Use `winpilot_wait(waitForText="Saved")` or `winpilot_wait()` (visual frame stability diff).
+5. **Wrap up cleanly**:
+   - Call `winpilot_hud(command="hide")` when the desktop workflow is fully done (or let the 45s idle timer hide the HUD automatically).
+
+## Independent Dual-Cursor & Input Modes
+
+WinPilot keeps an **independent Virtual AI Cursor** on the overlay while minimizing disruption to the user's physical mouse:
+
+- **`mode: "auto"` (default)**:
+  1. Tries pure background **UIA Patterns** (`Invoke`, `Toggle`, `Select`, `Expand`, `Value`, `Scroll`) — zero cursor movement, zero focus steal.
+  2. Tries direct **Child-HWND `PostMessage`** for Win32/classic windows — zero cursor movement, zero focus steal.
+  3. Only when Chromium/Electron/DirectX/custom UI requires hardware input (and the user hasn't toggled **`仅后台`** lock on the HUD), performs a sub-50ms atomic `SendInput` pulse and **immediately restores the user's physical cursor**.
+- **`mode: "background"`**: Strict no-mouse-hijack mode. Never moves the user's physical mouse or steals focus.
+- **`mode: "foreground"`**: Explicit foreground control when requested (e.g., complex drag-and-drop or multi-key global chords).
+
+## Typing & Chinese / Unicode Safety
+
+- `winpilot_type` automatically uses UIA `ValuePattern`, background `WM_CHAR`, `SendInput(KEYEVENTF_UNICODE)`, or clipboard-preserving paste (`Ctrl+V` with original clipboard restored) so Chinese/Unicode text lands cleanly regardless of active IME state.
+
+## Multi-Language HUD (Auto-Follows Antigravity)
+
+- The Glass HUD and live action ticker ship with **20 built-in languages** (`en`, `zh-Hans`, `zh-Hant`, `ja`, `ko`, `es`, `fr`, `de`, `pt`, `ru`, `it`, `vi`, `th`, `id`, `tr`, `pl`, `nl`, `uk`, `ar`, `hi`).
+- By default, WinPilot automatically follows **Antigravity's configured display language** (reading `%APPDATA%\Antigravity\app_storage.json`, `%USERPROFILE%\.gemini\config\config.json`, Antigravity IDE `argv.json`, and falling back to Windows UI culture when Antigravity is set to **System default**), and live-watches those config files so changing Antigravity's language updates the HUD immediately without restart.
+- To temporarily override or reset to auto-follow, call `winpilot_hud(command="set_language", language="en")` (or `language="auto"`), or pass `--lang <tag|auto>` / `WINPILOT_LANG` on the CLI.
+
+## Safety & User Control Guardrails
+
+- The user can toggle **`仅后台`**, click **`暂停`**, click **`停止`**, or press global hotkey **`Ctrl+Alt+Esc`** at any moment.
+- If a tool returns `paused_by_user` or `stopped_by_user`, **stop immediately** and inform the user — never retry in a loop.
+- If a tool returns `background_only_locked`, explain which control needs foreground input and ask whether they want to unlock `仅后台` on the HUD.
+- Never submit forms, send messages, delete data, purchase items, or pass `allowSystemShortcut: true` for `Alt+F4` / `Win+L` unless explicitly instructed by the user.
+
+## CLI Fallback Reference
+
+If MCP tools are not loaded in the current session, invoke `winpilot.exe` directly:
+
+```powershell
+$WP = "$env:USERPROFILE\.gemini\config\plugins\winpilot\bin\winpilot.exe"
+& $WP windows
+& $WP snapshot --window Notepad --out "$env:TEMP\wp.jpg"
+& $WP click --ref e4
+& $WP type --text "你好 WinPilot" --enter
+& $WP batch --window Notepad --json '[{"action":"click","refId":"e3"},{"action":"type","text":"hello","pressEnter":true},{"action":"wait"}]'
+& $WP hud demo --agent-name Gemini
+```

@@ -1,0 +1,161 @@
+<Window x:Class="WinPilot.Hud.StatusPillWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        SizeToContent="WidthAndHeight"
+        ResizeMode="NoResize">
+    <Window.Resources>
+        <Style x:Key="PillActionBtn" TargetType="Button">
+            <Setter Property="Foreground" Value="#E2E8F0" />
+            <Setter Property="Background" Value="#24FFFFFF" />
+            <Setter Property="BorderBrush" Value="#28FFFFFF" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="10,4" />
+            <Setter Property="FontFamily" Value="Segoe UI Variable Text, Microsoft YaHei UI, Yu Gothic UI, Malgun Gothic, Segoe UI" />
+            <Setter Property="FontSize" Value="11.5" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="12"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#3DFFFFFF" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#55FFFFFF" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Border x:Name="PillRoot"
+            Margin="14,10,14,18"
+            CornerRadius="24"
+            Background="#EB111421"
+            BorderThickness="1.4"
+            Padding="14,8,10,8"
+            MouseLeftButtonDown="PillRoot_MouseLeftButtonDown">
+        <Border.BorderBrush>
+            <LinearGradientBrush x:Name="PillRimBrush" StartPoint="0,0" EndPoint="1,0">
+                <LinearGradientBrush.RelativeTransform>
+                    <RotateTransform x:Name="PillRimRotate" CenterX="0.5" CenterY="0.5" Angle="0" />
+                </LinearGradientBrush.RelativeTransform>
+                <GradientStop Color="#38BDF8" Offset="0.00" />
+                <GradientStop Color="#4285F4" Offset="0.22" />
+                <GradientStop Color="#8B5CF6" Offset="0.50" />
+                <GradientStop Color="#EC4899" Offset="0.78" />
+                <GradientStop Color="#38BDF8" Offset="1.00" />
+            </LinearGradientBrush>
+        </Border.BorderBrush>
+        <Border.Effect>
+            <DropShadowEffect x:Name="PillGlow" Color="#6366F1" BlurRadius="20" ShadowDepth="4" Opacity="0.55" />
+        </Border.Effect>
+
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <!-- Animated Four-Pointed Gemini Star Emblem -->
+            <Grid Width="22" Height="22" Margin="0,0,10,0" VerticalAlignment="Center">
+                <Ellipse x:Name="StarHalo" Width="22" Height="22" Opacity="0.32">
+                    <Ellipse.Fill>
+                        <RadialGradientBrush>
+                            <GradientStop Color="#8B5CF6" Offset="0" />
+                            <GradientStop Color="#008B5CF6" Offset="1" />
+                        </RadialGradientBrush>
+                    </Ellipse.Fill>
+                </Ellipse>
+                <Path x:Name="StarIcon"
+                      Width="16" Height="16"
+                      Stretch="Uniform"
+                      RenderTransformOrigin="0.5,0.5"
+                      Data="M 12,0 C 12,7 17,12 24,12 C 17,12 12,17 12,24 C 12,17 7,12 0,12 C 7,12 12,7 12,0 Z">
+                    <Path.RenderTransform>
+                        <ScaleTransform ScaleX="1" ScaleY="1" />
+                    </Path.RenderTransform>
+                    <Path.Fill>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                            <GradientStop Color="#60A5FA" Offset="0.0" />
+                            <GradientStop Color="#A78BFA" Offset="0.5" />
+                            <GradientStop Color="#F472B6" Offset="1.0" />
+                        </LinearGradientBrush>
+                    </Path.Fill>
+                </Path>
+            </Grid>
+
+            <!-- Primary Title + Live Action Ticker -->
+            <StackPanel VerticalAlignment="Center" Margin="0,0,14,0" MaxWidth="420">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock x:Name="HeadlineText"
+                               Text="Gemini is using your PC"
+                               Foreground="#F8FAFC"
+                               FontFamily="Segoe UI Variable Display, Microsoft YaHei UI, Yu Gothic UI, Malgun Gothic, Segoe UI"
+                               FontSize="13"
+                               FontWeight="SemiBold" />
+                    <Border x:Name="ModeBadge"
+                            Margin="8,0,0,0"
+                            Padding="6,1.5"
+                            CornerRadius="8"
+                            Background="#2638BDF8"
+                            BorderBrush="#5538BDF8"
+                            BorderThickness="1"
+                            VerticalAlignment="Center">
+                        <TextBlock x:Name="ModeBadgeText"
+                                   Text="Virtual Cursor"
+                                   Foreground="#7DD3FC"
+                                   FontFamily="Segoe UI Variable Text, Microsoft YaHei UI, Yu Gothic UI, Malgun Gothic, Segoe UI"
+                                   FontSize="10"
+                                   FontWeight="SemiBold" />
+                    </Border>
+                </StackPanel>
+                <TextBlock x:Name="SubtitleText"
+                           Text="Ready · Press Ctrl+Alt+Esc to stop"
+                           Foreground="#94A3B8"
+                           FontFamily="Segoe UI Variable Text, Microsoft YaHei UI, Yu Gothic UI, Malgun Gothic, Segoe UI"
+                           FontSize="11"
+                           TextTrimming="CharacterEllipsis"
+                           Margin="0,1,0,0" />
+            </StackPanel>
+
+            <!-- Lock Background-Only Toggle -->
+            <Button x:Name="BgLockBtn"
+                    Style="{StaticResource PillActionBtn}"
+                    Content="BG Only"
+                    ToolTip="Lock strict background mode — never moves your mouse or steals focus"
+                    Margin="0,0,6,0"
+                    Click="BgLockBtn_Click" />
+
+            <!-- Pause / Resume Button -->
+            <Button x:Name="PauseBtn"
+                    Style="{StaticResource PillActionBtn}"
+                    Content="Pause"
+                    Margin="0,0,6,0"
+                    Click="PauseBtn_Click" />
+
+            <!-- Emergency Stop Button -->
+            <Button x:Name="StopBtn"
+                    Style="{StaticResource PillActionBtn}"
+                    Content="Stop"
+                    Background="#38EF4444"
+                    BorderBrush="#77F87171"
+                    Foreground="#FECACA"
+                    ToolTip="Immediately stop AI control (Ctrl+Alt+Esc)"
+                    Click="StopBtn_Click" />
+        </StackPanel>
+    </Border>
+</Window>

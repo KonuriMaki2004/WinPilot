@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "winpilot": {
+      "command": "C:\\path\\to\\winpilot.exe",
+      "args": ["mcp", "--agent-name", "Gemini"],
+      "env": {
+        "WINPILOT_AGENT_NAME": "Gemini"
+      }
+    }
+  }
+}

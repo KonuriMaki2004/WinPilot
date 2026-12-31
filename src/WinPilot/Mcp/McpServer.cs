@@ -1,0 +1,698 @@
+using System.IO;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using WinPilot.Core.Automation;
+using WinPilot.Core.Localization;
+using WinPilot.Core.Models;
+using WinPilot.Core.Native;
+
+namespace WinPilot.Mcp;
+
+/// <summary>
+/// Zero-dependency JSON-RPC 2.0 MCP stdio server returning native MCP ImageContent + token-lean UTF-8 text.
+/// Never writes logs to stdout; stderr is reserved for diagnostics.
+/// </summary>
+public sealed class McpServer
+{
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    private readonly PilotSession _session;
+
+    public McpServer(PilotSession session)
+    {
+        _session = session;
+    }
+
+    public async Task RunAsync()
+    {
+        Console.InputEncoding = new UTF8Encoding(false);
+        Console.OutputEncoding = new UTF8Encoding(false);
+
+        using var reader = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+        using var writer = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
+
+        string? line;
+        while ((line = await reader.ReadLineAsync()) != null)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+
+            JsonNode? root;
+            try
+            {
+                root = JsonNode.Parse(line);
+            }
+            catch (Exception ex)
+            {
+                await WriteErrorAsync(writer, null, -32700, $"Parse error: {ex.Message}");
+                continue;
+            }
+
+            if (root is not JsonObject req) continue;
+
+            JsonNode? id = req["id"]?.DeepClone();
+            string method = req["method"]?.GetValue<string>() ?? string.Empty;
+            JsonObject? @params = req["params"] as JsonObject;
+
+            if (id == null)
+            {
+                continue;
+            }
+
+            try
+            {
+                JsonNode result = method switch
+                {
+                    "initialize" => HandleInitialize(@params),
+                    "ping" => new JsonObject(),
+                    "tools/list" => HandleToolsList(),
+                    "tools/call" => await HandleToolCallAsync(@params),
+                    _ => throw new NotSupportedException($"Method not found: {method}")
+                };
+
+                var response = new JsonObject
+                {
+                    ["jsonrpc"] = "2.0",
+                    ["id"] = id,
+                    ["result"] = result
+                };
+                await writer.WriteLineAsync(response.ToJsonString(JsonOpts));
+            }
+            catch (NotSupportedException ex)
+            {
+                await WriteErrorAsync(writer, id, -32601, ex.Message);
+            }
+            catch (Exception ex)
+            {
+                await WriteErrorAsync(writer, id, -32603, ex.Message);
+            }
+        }
+    }
+
+    private static JsonNode HandleInitialize(JsonObject? @params)
+    {
+        string clientProtocol = @params?["protocolVersion"]?.GetValue<string>() ?? "2024-11-05";
+        return new JsonObject
+        {
+            ["protocolVersion"] = clientProtocol,
+            ["capabilities"] = new JsonObject
+            {
+                ["tools"] = new JsonObject { ["listChanged"] = false }
+            },
+            ["serverInfo"] = new JsonObject
+            {
+                ["name"] = "winpilot",
+                ["version"] = "0.2.1"
+            }
+        };
+    }
+
+    private static JsonNode HandleToolsList()
+    {
+        var tools = new JsonArray
+        {
+            ToolDef("winpilot_list_windows",
+                "List visible Windows apps, owned dialogs/popups, and monitors with DPI scales.",
+                new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["filter"] = Prop("string", "Optional filter matching title, process, or HWND."),
+                        ["includeMinimized"] = Prop("boolean", "Include minimized windows (default true).")
+                    }
+                }),
+
+            ToolDef("winpilot_snapshot",
+                "Capture a window (even when occluded via PrintWindow or Windows.Graphics.Capture WGC for 3D/DirectX/OpenGL/Unity) or monitor, inspect UIA controls (e*) + auto Windows OCR (o*), optionally crop/zoom a region 1:1, and return a Set-of-Mark annotated image + lean element list.",
+                new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["window"] = Prop("string", "HWND hex, process name, or title substring. Omit for foreground window."),
+                        ["fullScreen"] = Prop("boolean", "Capture an entire monitor instead of a single window."),
+                        ["monitorIndex"] = Prop("integer", "0-based monitor index when fullScreen=true."),
+                        ["captureMethod"] = Prop("string", "'auto' (default: WGC for 3D/Unity or blank PrintWindow), 'wgc', 'printwindow', or 'bitblt'."),
+                        ["includeUia"] = Prop("boolean", "Inspect UIA controls (default true)."),
+                        ["includeOcr"] = Prop("string", "'auto' (default, runs if <8 interactive UIA controls), 'always', or 'never'."),
+                        ["annotate"] = Prop("boolean", "Draw Set-of-Mark boxes & badges (default true)."),
+                        ["showGrid"] = Prop("boolean", "Draw coordinate ruler along top/left edges (default true)."),
+                        ["includeScreenshot"] = Prop("boolean", "Return rendered image (default true). Set false for ultra-fast ~70ms UIA-only read."),
+                        ["maxEdge"] = Prop("integer", "Max image width/height in pixels (default 1280)."),
+                        ["maxElements"] = Prop("integer", "Max UIA elements (default 120)."),
+                        ["query"] = Prop("string", "Filter elements containing substring."),
+                        ["sourceSnapshotId"] = Prop("string", "Optional prior snapshotId whose pixel space cropX/Y/Width/Height refer to."),
+                        ["cropX"] = Prop("integer", "Optional 1:1 zoom crop left X (in prior snapshot or window pixels)."),
+                        ["cropY"] = Prop("integer", "Optional 1:1 zoom crop top Y."),
+                        ["cropWidth"] = Prop("integer", "Optional 1:1 zoom crop width."),
+                        ["cropHeight"] = Prop("integer", "Optional 1:1 zoom crop height.")
+                    }
+                }),
+
+            ToolDef("winpilot_click",
+                "Click a UI element by refId (e*/o*) or snapshot/screen (x,y). Automatically compensates if the window moved since snapshotId and guards against resizes.",
+                new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["refId"] = Prop("string", "Element ref ID (e.g. 'e4', 'o2')."),
+                        ["x"] = Prop("integer", "X coordinate (snapshot image px by default)."),
+                        ["y"] = Prop("integer", "Y coordinate (snapshot image px by default)."),
+                        ["coordSpace"] = Prop("string", "'snapshot' (default) or 'screen'."),
+                        ["button"] = Prop("string", "'left' (default), 'right', 'middle', or 'double'."),
+                        ["window"] = Prop("string", "Optional target window selector."),
+                        ["snapshotId"] = Prop("string", "Optional snapshotId (keeps last 6 snapshots for multi-window workflows)."),
+                        ["mode"] = Prop("string", "'auto' (default), 'background', or 'foreground'.")
+                    }
+                }),
+
+            ToolDef("winpilot_type",
+                "Type text cleanly (Chinese/Unicode IME-safe) via UIA ValuePattern, background WM_CHAR, or atomic Unicode injection.",
+                new JsonObject
+                {
+                    ["type"] = "object",
+                    ["required"] = new JsonArray("text"),
+                    ["properties"] = new JsonObject
+                    {
+                        ["text"] = Prop("string", "Text to input."),
+                        ["refId"] = Prop("string", "Optional target element ref ID."),
+                        ["x"] = Prop("integer", "Optional X coordinate."),
+                        ["y"] = Prop("integer", "Optional Y coordinate."),
+                        ["coordSpace"] = Prop("string", "'snapshot' (default) or 'screen'."),
+                        ["clearFirst"] = Prop("boolean", "Clear existing content first (default false)."),
+                        ["pressEnter"] = Prop("boolean", "Press Enter after typing (default false)."),
+                        ["window"] = Prop("string", "Optional target window selector."),
+                        ["snapshotId"] = Prop("string", "Optional snapshotId."),
+                        ["mode"] = Prop("string", "'auto' (default), 'background', or 'foreground'.")
+                    }
+                }),
+
+            ToolDef("winpilot_hotkey",
+                "Send a key or shortcut chord (e.g. 'Enter', 'Ctrl+S', 'Ctrl+Shift+P'). Sensitive system chords (Alt+F4, Win+L) blocked unless allowSystemShortcut=true.",
+                new JsonObject
+                {
+                    ["type"] = "object",
+                    ["required"] = new JsonArray("keys"),
+                    ["properties"] = new JsonObject
+                    {
+                        ["keys"] = Prop("string", "Key or chord."),
+                        ["window"] = Prop("string", "Optional target window selector."),
+                        ["mode"] = Prop("string", "'auto' (default), 'background', or 'foreground'."),
+                        ["allowSystemShortcut"] = Prop("boolean", "Allow sensitive system chords (default false).")
+                    }
+                }),
+
+            ToolDef("winpilot_scroll",
+                "Scroll up/down/left/right via UIA ScrollPattern or background WM_MOUSEWHEEL without hijacking user mouse.",
+                new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["direction"] = Prop("string", "'down' (default), 'up', 'left', or 'right'."),
+                        ["amount"] = Prop("integer", "Scroll steps (default 3, max 20)."),
+                        ["refId"] = Prop("string", "Optional scrollable ref ID."),
+                        ["x"] = Prop("integer", "Optional X coordinate."),
+                        ["y"] = Prop("integer", "Optional Y coordinate."),
+                        ["coordSpace"] = Prop("string", "'snapshot' (default) or 'screen'."),
+                        ["window"] = Prop("string", "Optional target window selector."),
+                        ["snapshotId"] = Prop("string", "Optional snapshotId."),
+                        ["mode"] = Prop("string", "'auto' (default), 'background', or 'foreground'.")
+                    }
+                }),
+
+            ToolDef("winpilot_drag",
+                "Smoothly drag from (fromX,fromY) to (toX,toY) and restore the user's physical cursor immediately.",
+                new JsonObject
+                {
+                    ["type"] = "object",
+                    ["required"] = new JsonArray("fromX", "fromY", "toX", "toY"),
+                    ["properties"] = new JsonObject
+                    {
+                        ["fromX"] = Prop("integer", "Start X."),
+                        ["fromY"] = Prop("integer", "Start Y."),
+                        ["toX"] = Prop("integer", "End X."),
+                        ["toY"] = Prop("integer", "End Y."),
+                        ["coordSpace"] = Prop("string", "'snapshot' (default) or 'screen'."),
+                        ["window"] = Prop("string", "Optional target window selector."),
+                        ["snapshotId"] = Prop("string", "Optional snapshotId."),
+                        ["mode"] = Prop("string", "'auto' (default) or 'foreground'.")
+                    }
+                }),
+
+            ToolDef("winpilot_batch",
+                "Execute ordered UI steps (click, type, hotkey, scroll, drag, wait, focus) in ONE tool call, optionally returning a fresh annotated snapshot.",
+                new JsonObject
+                {
+                    ["type"] = "object",
+                    ["required"] = new JsonArray("steps"),
+                    ["properties"] = new JsonObject
+                    {
+                        ["steps"] = new JsonObject
+                        {
+                            ["type"] = "array",
+                            ["description"] = "Ordered action steps.",
+                            ["items"] = new JsonObject { ["type"] = "object" }
+                        },
+                        ["window"] = Prop("string", "Optional target window selector."),
+                        ["snapshotId"] = Prop("string", "Optional snapshotId for step refs/coordinates."),
+                        ["mode"] = Prop("string", "'auto' (default), 'background', or 'foreground'."),
+                        ["snapshotAfter"] = Prop("boolean", "Capture fresh snapshot after all steps (default true).")
+                    }
+                }),
+
+            ToolDef("winpilot_wait",
+                "Wait until UI text appears, or omit waitForText to wait until pixels stabilize.",
+                new JsonObject
+                {
+                    ["type"] = "object",
+                    ["properties"] = new JsonObject
+                    {
+                        ["waitForText"] = Prop("string", "Optional UI text substring."),
+                        ["timeoutMs"] = Prop("integer", "Timeout in ms (default 6000)."),
+                        ["window"] = Prop("string", "Optional target window selector.")
+                    }
+                }),
+
+            ToolDef("winpilot_window_control",
+                "Launch an app (detached from MCP job) or manage a window (focus, restore, maximize, minimize, close, move_resize).",
+                new JsonObject
+                {
+                    ["type"] = "object",
+                    ["required"] = new JsonArray("operation"),
+                    ["properties"] = new JsonObject
+                    {
+                        ["operation"] = Prop("string", "'launch', 'focus', 'restore', 'maximize', 'minimize', 'close', or 'move_resize'."),
+                        ["window"] = Prop("string", "Target window selector."),
+                        ["target"] = Prop("string", "Executable/URL to launch."),
+                        ["arguments"] = Prop("string", "Optional launch arguments."),
+                        ["background"] = Prop("boolean", "Start minimized (default false)."),
+                        ["x"] = Prop("integer", "X for move_resize."),
+                        ["y"] = Prop("integer", "Y for move_resize."),
+                        ["width"] = Prop("integer", "Width for move_resize."),
+                        ["height"] = Prop("integer", "Height for move_resize.")
+                    }
+                }),
+
+            ToolDef("winpilot_hud",
+                "Control the translucent glass HUD (automatically localized to Antigravity's display language), glowing border aura, independent virtual cursor, and background-only lock.",
+                new JsonObject
+                {
+                    ["type"] = "object",
+                    ["required"] = new JsonArray("command"),
+                    ["properties"] = new JsonObject
+                    {
+                        ["command"] = Prop("string", "'show', 'hide', 'status', 'pause', 'resume', 'stop', 'set_agent', 'set_mode', 'set_language', or 'demo'."),
+                        ["agentName"] = Prop("string", "HUD display name (default 'Gemini')."),
+                        ["actionText"] = Prop("string", "Optional status subtitle."),
+                        ["mode"] = Prop("string", "'auto', 'background', or 'foreground'."),
+                        ["backgroundOnlyLock"] = Prop("boolean", "Lock strict background-only execution."),
+                        ["language"] = Prop("string", "Optional display language override (e.g. 'en', 'zh-CN', 'zh-TW', 'ja', 'ko') or 'auto' to follow Antigravity's language setting.")
+                    }
+                })
+        };
+
+        return new JsonObject { ["tools"] = tools };
+    }
+
+    private async Task<JsonNode> HandleToolCallAsync(JsonObject? @params)
+    {
+        string name = @params?["name"]?.GetValue<string>() ?? string.Empty;
+        JsonObject args = @params?["arguments"] as JsonObject ?? new JsonObject();
+
+        return name switch
+        {
+            "winpilot_list_windows" => CallListWindows(args),
+            "winpilot_snapshot" => await CallSnapshotAsync(args),
+            "winpilot_click" => CallClick(args),
+            "winpilot_type" => CallType(args),
+            "winpilot_hotkey" => CallHotkey(args),
+            "winpilot_scroll" => CallScroll(args),
+            "winpilot_drag" => CallDrag(args),
+            "winpilot_batch" => await CallBatchAsync(args),
+            "winpilot_wait" => await CallWaitAsync(args),
+            "winpilot_window_control" => CallWindowControl(args),
+            "winpilot_hud" => await CallHudAsync(args),
+            _ => ErrorResult($"Unknown tool: {name}")
+        };
+    }
+
+    private JsonNode CallListWindows(JsonObject args)
+    {
+        string? filter = Str(args, "filter");
+        bool includeMin = Bool(args, "includeMinimized", true);
+        var payload = new
+        {
+            wgcSupported = _session.Capture.IsWgcSupported,
+            monitors = DpiHelper.GetMonitors(),
+            windows = _session.Windows.ListWindows(includeMin, filter)
+        };
+        return TextResult(JsonSerializer.Serialize(payload, JsonOpts));
+    }
+
+    private async Task<JsonNode> CallSnapshotAsync(JsonObject args)
+    {
+        var opts = new SnapshotOptions
+        {
+            Window = Str(args, "window"),
+            FullScreen = Bool(args, "fullScreen", false),
+            MonitorIndex = IntOpt(args, "monitorIndex"),
+            CaptureMethod = Str(args, "captureMethod") ?? "auto",
+            IncludeUia = Bool(args, "includeUia", true),
+            IncludeOcr = Str(args, "includeOcr") ?? "auto",
+            Annotate = Bool(args, "annotate", true),
+            ShowGrid = Bool(args, "showGrid", true),
+            IncludeScreenshot = Bool(args, "includeScreenshot", true),
+            MaxEdge = Int(args, "maxEdge", 1280),
+            MaxElements = Int(args, "maxElements", 120),
+            Query = Str(args, "query"),
+            SourceSnapshotId = Str(args, "sourceSnapshotId"),
+            CropX = IntOpt(args, "cropX"),
+            CropY = IntOpt(args, "cropY"),
+            CropWidth = IntOpt(args, "cropWidth"),
+            CropHeight = IntOpt(args, "cropHeight")
+        };
+
+        var snap = await _session.SnapshotAsync(opts);
+        return BuildSnapshotMcpResult(snap);
+    }
+
+    private JsonNode CallClick(JsonObject args)
+    {
+        var res = _session.Click(
+            refId: Str(args, "refId"),
+            x: IntOpt(args, "x"),
+            y: IntOpt(args, "y"),
+            coordSpace: Str(args, "coordSpace") ?? "snapshot",
+            button: Str(args, "button") ?? "left",
+            window: Str(args, "window"),
+            mode: Str(args, "mode"),
+            snapshotId: Str(args, "snapshotId"));
+        return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: !res.Success);
+    }
+
+    private JsonNode CallType(JsonObject args)
+    {
+        var res = _session.TypeText(
+            text: Str(args, "text") ?? "",
+            refId: Str(args, "refId"),
+            x: IntOpt(args, "x"),
+            y: IntOpt(args, "y"),
+            coordSpace: Str(args, "coordSpace") ?? "snapshot",
+            clearFirst: Bool(args, "clearFirst", false),
+            pressEnter: Bool(args, "pressEnter", false),
+            window: Str(args, "window"),
+            mode: Str(args, "mode"),
+            snapshotId: Str(args, "snapshotId"));
+        return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: !res.Success);
+    }
+
+    private JsonNode CallHotkey(JsonObject args)
+    {
+        var res = _session.Hotkey(
+            keys: Str(args, "keys") ?? "",
+            window: Str(args, "window"),
+            mode: Str(args, "mode"),
+            allowSystemShortcut: Bool(args, "allowSystemShortcut", false));
+        return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: !res.Success);
+    }
+
+    private JsonNode CallScroll(JsonObject args)
+    {
+        var res = _session.Scroll(
+            direction: Str(args, "direction") ?? "down",
+            amount: Int(args, "amount", 3),
+            refId: Str(args, "refId"),
+            x: IntOpt(args, "x"),
+            y: IntOpt(args, "y"),
+            coordSpace: Str(args, "coordSpace") ?? "snapshot",
+            window: Str(args, "window"),
+            mode: Str(args, "mode"),
+            snapshotId: Str(args, "snapshotId"));
+        return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: !res.Success);
+    }
+
+    private JsonNode CallDrag(JsonObject args)
+    {
+        var res = _session.Drag(
+            fromX: Int(args, "fromX", 0),
+            fromY: Int(args, "fromY", 0),
+            toX: Int(args, "toX", 0),
+            toY: Int(args, "toY", 0),
+            coordSpace: Str(args, "coordSpace") ?? "snapshot",
+            window: Str(args, "window"),
+            mode: Str(args, "mode"),
+            snapshotId: Str(args, "snapshotId"));
+        return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: !res.Success);
+    }
+
+    private async Task<JsonNode> CallBatchAsync(JsonObject args)
+    {
+        var stepsNode = args["steps"] as JsonArray;
+        var steps = stepsNode != null
+            ? JsonSerializer.Deserialize<List<BatchStep>>(stepsNode.ToJsonString(), JsonOpts) ?? new()
+            : new List<BatchStep>();
+
+        var result = await _session.ExecuteBatchAsync(
+            steps,
+            window: Str(args, "window"),
+            mode: Str(args, "mode"),
+            snapshotAfter: Bool(args, "snapshotAfter", true),
+            snapshotId: Str(args, "snapshotId"));
+
+        var content = new JsonArray();
+        var sb = new StringBuilder();
+        var header = new
+        {
+            result.Success,
+            result.CompletedSteps,
+            result.TotalSteps,
+            result.ElapsedMs,
+            steps = result.StepResults.Select(s => new { s.Action, s.Success, s.Delivery, s.ErrorCode, s.ElapsedMs, s.Message })
+        };
+        sb.AppendLine(JsonSerializer.Serialize(header, JsonOpts));
+
+        if (result.FinalSnapshot != null)
+        {
+            sb.AppendLine(FormatSnapshotTextBlock(result.FinalSnapshot));
+        }
+
+        content.Add(new JsonObject
+        {
+            ["type"] = "text",
+            ["text"] = sb.ToString().TrimEnd()
+        });
+
+        if (result.FinalSnapshot?.ImageBytes != null)
+        {
+            content.Add(new JsonObject
+            {
+                ["type"] = "image",
+                ["data"] = Convert.ToBase64String(result.FinalSnapshot.ImageBytes),
+                ["mimeType"] = result.FinalSnapshot.ImageMimeType ?? "image/jpeg"
+            });
+        }
+
+        return new JsonObject
+        {
+            ["content"] = content,
+            ["isError"] = !result.Success
+        };
+    }
+
+    private async Task<JsonNode> CallWaitAsync(JsonObject args)
+    {
+        var res = await _session.WaitAsync(
+            waitForText: Str(args, "waitForText"),
+            timeoutMs: Int(args, "timeoutMs", 6000),
+            window: Str(args, "window"));
+        return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: !res.Success);
+    }
+
+    private JsonNode CallWindowControl(JsonObject args)
+    {
+        string op = (Str(args, "operation") ?? "").ToLowerInvariant();
+        if (op == "launch")
+        {
+            string target = Str(args, "target") ?? "";
+            var (ok, pid, msg) = _session.Windows.LaunchApp(target, Str(args, "arguments"), Bool(args, "background", false));
+            return TextResult(JsonSerializer.Serialize(new { success = ok, pid, message = msg }, JsonOpts), isError: !ok);
+        }
+
+        var win = _session.Windows.ResolveWindow(Str(args, "window"));
+        if (win == null) return ErrorResult("Target window not found.");
+
+        bool success = op == "move_resize"
+            ? _session.Windows.MoveResizeWindow(win.Hwnd, Int(args, "x", win.Bounds.X), Int(args, "y", win.Bounds.Y),
+                Int(args, "width", win.Bounds.Width), Int(args, "height", win.Bounds.Height))
+            : _session.Windows.SetWindowState(win.Hwnd, op);
+
+        return TextResult(JsonSerializer.Serialize(new { success, operation = op, window = win }, JsonOpts), isError: !success);
+    }
+
+    private async Task<JsonNode> CallHudAsync(JsonObject args)
+    {
+        string cmd = (Str(args, "command") ?? "status").ToLowerInvariant();
+        string? agent = Str(args, "agentName");
+        if (!string.IsNullOrWhiteSpace(agent)) _session.Hud.AgentName = agent;
+
+        string? mode = Str(args, "mode");
+        if (!string.IsNullOrWhiteSpace(mode)) _session.DefaultMode = mode;
+
+        string? language = Str(args, "language");
+        if (!string.IsNullOrWhiteSpace(language))
+        {
+            AppLocaleResolver.OverrideLanguage = language;
+            _session.Hud.LanguageOverride = AppLocaleResolver.OverrideLanguage;
+        }
+
+        if (cmd == "demo")
+        {
+            var mon = DpiHelper.GetMonitors().FirstOrDefault(m => m.IsPrimary) ?? new MonitorInfoModel { Bounds = new RectBox(0, 0, 1920, 1080), DpiScale = 1.0 };
+            _session.Hud.Send(new HudCommand
+            {
+                Type = "show",
+                AgentName = _session.Hud.AgentName,
+                ActionText = WinPilotStrings.Current.DemoRunning,
+                ModeLabel = _session.DefaultMode,
+                Language = language,
+                MonitorBounds = mon.Bounds,
+                MonitorDpiScale = mon.DpiScale
+            });
+            int cx = mon.Bounds.CenterX, cy = mon.Bounds.CenterY;
+            _session.Hud.AnimateVirtualCursor(cx - 220, cy - 80, new RectBox(cx - 280, cy - 110, 120, 60));
+            await Task.Delay(350);
+            _session.Hud.PlayClickRipple(cx - 220, cy - 80, "left");
+            await Task.Delay(450);
+            _session.Hud.AnimateVirtualCursor(cx + 180, cy + 40, new RectBox(cx + 120, cy + 10, 120, 60));
+            await Task.Delay(350);
+            _session.Hud.PlayClickRipple(cx + 180, cy + 40, "right");
+            return TextResult(JsonSerializer.Serialize(_session.Hud.GetStatus(), JsonOpts));
+        }
+
+        string ipcType = cmd switch
+        {
+            "status" => "get_status",
+            "set_agent" => "status_update",
+            _ => cmd
+        };
+
+        bool? bgLock = args.ContainsKey("backgroundOnlyLock") ? Bool(args, "backgroundOnlyLock", false) : null;
+        var resp = _session.Hud.Send(new HudCommand
+        {
+            Type = ipcType,
+            AgentName = _session.Hud.AgentName,
+            ActionText = Str(args, "actionText"),
+            ModeLabel = mode,
+            BackgroundOnlyLock = bgLock,
+            Language = language
+        }, 500);
+
+        return TextResult(JsonSerializer.Serialize(resp ?? new HudStatusResponse { Ok = false }, JsonOpts));
+    }
+
+    private static JsonNode BuildSnapshotMcpResult(SnapshotResult snap)
+    {
+        var content = new JsonArray
+        {
+            new JsonObject
+            {
+                ["type"] = "text",
+                ["text"] = FormatSnapshotTextBlock(snap)
+            }
+        };
+
+        if (snap.ImageBytes != null)
+        {
+            content.Add(new JsonObject
+            {
+                ["type"] = "image",
+                ["data"] = Convert.ToBase64String(snap.ImageBytes),
+                ["mimeType"] = snap.ImageMimeType ?? "image/jpeg"
+            });
+        }
+
+        return new JsonObject
+        {
+            ["content"] = content,
+            ["isError"] = false
+        };
+    }
+
+    private static string FormatSnapshotTextBlock(SnapshotResult snap)
+    {
+        var meta = new
+        {
+            snap.SnapshotId,
+            capture = snap.CaptureMethod,
+            window = snap.TargetWindow == null ? null : new
+            {
+                hwnd = snap.TargetWindow.HwndHex,
+                proc = snap.TargetWindow.ProcessName,
+                title = snap.TargetWindow.Title,
+                fg = snap.TargetWindow.IsForeground
+            },
+            cropped = snap.IsCropped ? true : (bool?)null,
+            bounds = $"{snap.CaptureBoundsScreen.X},{snap.CaptureBoundsScreen.Y},{snap.CaptureBoundsScreen.Width}x{snap.CaptureBoundsScreen.Height}",
+            img = $"{snap.ImageWidth}x{snap.ImageHeight}",
+            ocr = snap.OcrUsed ? snap.OcrNote : null,
+            elements = snap.Elements.Count,
+            ms = snap.ElapsedMs
+        };
+
+        return $"{JsonSerializer.Serialize(meta, JsonOpts)}\n{snap.ElementsSummary}";
+    }
+
+    private static JsonObject ToolDef(string name, string description, JsonObject inputSchema) => new()
+    {
+        ["name"] = name,
+        ["description"] = description,
+        ["inputSchema"] = inputSchema
+    };
+
+    private static JsonObject Prop(string type, string desc) => new()
+    {
+        ["type"] = type,
+        ["description"] = desc
+    };
+
+    private static JsonNode TextResult(string text, bool isError = false) => new JsonObject
+    {
+        ["content"] = new JsonArray
+        {
+            new JsonObject { ["type"] = "text", ["text"] = text }
+        },
+        ["isError"] = isError
+    };
+
+    private static JsonNode ErrorResult(string msg) => TextResult(msg, isError: true);
+
+    private static async Task WriteErrorAsync(StreamWriter writer, JsonNode? id, int code, string message)
+    {
+        var resp = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = id,
+            ["error"] = new JsonObject
+            {
+                ["code"] = code,
+                ["message"] = message
+            }
+        };
+        await writer.WriteLineAsync(resp.ToJsonString(JsonOpts));
+    }
+
+    private static string? Str(JsonObject obj, string key) => obj[key]?.GetValue<string>();
+    private static bool Bool(JsonObject obj, string key, bool def) => obj[key]?.GetValue<bool>() ?? def;
+    private static int Int(JsonObject obj, string key, int def) => obj[key]?.GetValue<int>() ?? def;
+    private static int? IntOpt(JsonObject obj, string key) => obj[key]?.GetValue<int>();
+}
