@@ -62,7 +62,7 @@ public sealed class ScreenCapture : ICaptureBackend, IDisposable
         {
             var wgcFrame = _wgc.TryCaptureWindow(
                 hWnd,
-                timeoutMs: Math.Max(900, options.FreshnessTimeoutMs),
+                timeoutMs: Math.Clamp(options.FreshnessTimeoutMs, 150, 1500),
                 freshness: options.Freshness,
                 afterQpcTicks: options.AfterQpcTicks,
                 afterFrameSequence: options.AfterFrameSequence);
@@ -80,7 +80,7 @@ public sealed class ScreenCapture : ICaptureBackend, IDisposable
             // PrintWindow returned blank (common on DirectX/OpenGL/Vulkan viewports) -> auto-upgrade to pooled WGC!
             var wgcFallback = _wgc.TryCaptureWindow(
                 hWnd,
-                timeoutMs: Math.Max(900, options.FreshnessTimeoutMs),
+                timeoutMs: Math.Clamp(options.FreshnessTimeoutMs, 250, 1500),
                 freshness: options.Freshness,
                 afterQpcTicks: options.AfterQpcTicks,
                 afterFrameSequence: options.AfterFrameSequence);

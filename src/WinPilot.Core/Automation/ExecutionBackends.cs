@@ -55,14 +55,16 @@ public sealed record TypeInputOptions(
     long? BaselineUserInputEpoch = null,
     bool AbortOnUserInput = true,
     bool RestoreCursor = true,
-    ExecutionAuthorityToken? BrokerToken = null);
+    ExecutionAuthorityToken? BrokerToken = null,
+    Func<string?>? MidActionAbortCheck = null);
 
 public sealed record ForegroundExecutionContext(
     long? BaselineUserInputEpoch = null,
     bool AbortOnUserInput = true,
     bool RestoreCursor = true,
     bool SkipFocusIfAlreadyTarget = false,
-    ExecutionAuthorityToken? BrokerToken = null);
+    ExecutionAuthorityToken? BrokerToken = null,
+    Func<string?>? MidActionAbortCheck = null);
 
 public interface IInputBackend
 {

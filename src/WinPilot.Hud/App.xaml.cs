@@ -81,13 +81,13 @@ public partial class App : Application
         _cursorTheme = CursorThemeResolver.Resolve(_agentName, explicitTheme);
 
         // 1. Start independent Input Ownership Monitor (dedicated hook thread) + Multi-Agent Broker
+        _brokerWindows = new WindowManager();
         _ownershipMonitor = new InputOwnershipMonitor(startHooks: true);
-        _broker = new WinPilotBroker(_ownershipMonitor, enableWatchdog: true);
+        _broker = new WinPilotBroker(_ownershipMonitor, enableWatchdog: true, isWindowAlive: _brokerWindows.IsWindowAlive);
         _broker.UpdateVisualMetadata(null, _agentName, _cursorTheme, null, _modeLabel);
         _broker.StateChanged += () => Dispatcher.BeginInvoke(RefreshUi);
 
         // Authoritative Broker-side foreground input executor (runs outside WPF Dispatcher!)
-        _brokerWindows = new WindowManager();
         var localVisualSink = new BrokerLocalVisualSink(this);
         _brokerInput = new InputEngine(_brokerWindows, localVisualSink, _ownershipMonitor, isBrokerExecutor: true);
         _brokerPipeServer = new BrokerPipeServer(
@@ -179,7 +179,7 @@ public partial class App : Application
         base.OnExit(e);
     }
 
-    private ActionResult ExecuteBrokerForegroundAction(BrokerRequest req, ExecutionAuthorityToken token)
+    private ActionResult ExecuteBrokerForegroundAction(BrokerRequest req, ExecutionAuthorityToken token, Func<string?> abortCheck)
     {
         if (_brokerInput == null || _brokerWindows == null)
         {
@@ -201,7 +201,9 @@ public partial class App : Application
             BaselineUserInputEpoch: token.CapturedUserInputEpoch,
             AbortOnUserInput: token.AbortOnUserInput,
             RestoreCursor: !forceFg,
-            SkipFocusIfAlreadyTarget: false);
+            SkipFocusIfAlreadyTarget: false,
+            BrokerToken: token,
+            MidActionAbortCheck: abortCheck);
 
         return act switch
         {

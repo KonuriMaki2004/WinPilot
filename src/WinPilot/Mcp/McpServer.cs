@@ -155,7 +155,7 @@ public sealed class McpServer
                         ["cropWidth"] = Prop("integer", "Optional 1:1 zoom crop width."),
                         ["cropHeight"] = Prop("integer", "Optional 1:1 zoom crop height."),
                         ["freshness"] = Prop("string", "WGC CaptureSessionPool freshness: 'latest' (default, fastest warm hit), 'fresh' (wait for frame after request start), or 'after_action'."),
-                        ["freshnessTimeoutMs"] = Prop("integer", "Max wait ms for 'fresh'/'after_action' WGC frame (default 350).")
+                        ["freshnessTimeoutMs"] = Prop("integer", "Max wait ms for 'fresh'/'after_action' warm WGC frame (default 350; cold WGC session startup allows up to 900ms).")
                     }
                 }),
 

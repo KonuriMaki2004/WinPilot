@@ -28,7 +28,7 @@ public sealed class BrokerPipeServer : IDisposable
     };
 
     private readonly WinPilotBroker _broker;
-    private readonly Func<BrokerRequest, ExecutionAuthorityToken, ActionResult>? _foregroundExecutor;
+    private readonly Func<BrokerRequest, ExecutionAuthorityToken, Func<string?>, ActionResult>? _foregroundExecutor;
     private readonly Action<HudCommand>? _onVisualCommand;
     private readonly string _pipeName;
     private readonly uint _expectedLogonSessionId;
@@ -38,6 +38,19 @@ public sealed class BrokerPipeServer : IDisposable
     public BrokerPipeServer(
         WinPilotBroker broker,
         Func<BrokerRequest, ExecutionAuthorityToken, ActionResult>? foregroundExecutor = null,
+        Action<HudCommand>? onVisualCommand = null,
+        string? pipeName = null)
+        : this(
+            broker,
+            foregroundExecutor == null ? null : (req, tok, _) => foregroundExecutor(req, tok),
+            onVisualCommand,
+            pipeName)
+    {
+    }
+
+    public BrokerPipeServer(
+        WinPilotBroker broker,
+        Func<BrokerRequest, ExecutionAuthorityToken, Func<string?>, ActionResult>? foregroundExecutor,
         Action<HudCommand>? onVisualCommand = null,
         string? pipeName = null)
     {
@@ -294,7 +307,7 @@ public sealed class BrokerPipeServer : IDisposable
                 var actRes = _broker.ExecuteForegroundAuthoritative(
                     token,
                     req.InputAction ?? "unknown",
-                    () => _foregroundExecutor(req, token));
+                    abortCheck => _foregroundExecutor(req, token, abortCheck));
 
                 return new BrokerResponse
                 {

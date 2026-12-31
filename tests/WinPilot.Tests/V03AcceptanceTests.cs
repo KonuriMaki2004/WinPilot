@@ -205,15 +205,24 @@ internal static class V03AcceptanceTests
         public string CursorTheme { get; set; } = "gemini";
         public string? LanguageOverride { get; set; }
         public bool Enabled { get; set; } = true;
-        public string? SessionId => "sess_test_01";
+        public string? SessionId { get; set; } = "sess_test_01";
         public string? BrokerInstanceId => "brk_test_01";
         public long LastKnownLeaseEpoch => 7;
-        public long LastKnownUserInputEpoch => 100;
-        public HudStatusResponse? GetStatus() => new() { Ok = true, InstanceId = "brk_test_01", StateEpoch = 1 };
+        public long LastKnownUserInputEpoch { get; set; } = 100;
+        public Func<HudStatusResponse?>? StatusProvider { get; set; }
+        public Func<IntPtr, int, string?, int, BrokerResponse?>? LeaseProvider { get; set; }
+        public Action<string?>? OnReleaseLease { get; set; }
+        public int AcquireRequests { get; private set; }
+        public HudStatusResponse? GetStatus() => StatusProvider != null ? StatusProvider() : new HudStatusResponse { Ok = true, InstanceId = "brk_test_01", StateEpoch = 1, UserInputEpoch = LastKnownUserInputEpoch };
         public HudStatusResponse? GetGuardStatus() => GetStatus();
         public HudStatusResponse? Send(HudCommand cmd, int timeoutMs = 300) => GetStatus();
-        public BrokerResponse? AcquireDesktopLease(IntPtr targetHwnd, int targetPid, string? targetProcess, int ttlMs = 3000) => null;
-        public void ReleaseDesktopLease(string? leaseId) { }
+        public BrokerResponse? AcquireDesktopLease(IntPtr targetHwnd, int targetPid, string? targetProcess, int ttlMs = 3000)
+        {
+            AcquireRequests++;
+            if (LeaseProvider != null) return LeaseProvider(targetHwnd, targetPid, targetProcess, ttlMs);
+            return new BrokerResponse { Ok = true, BrokerInstanceId = "brk_test_01", SessionId = SessionId, LeaseId = "lease_simple_1", LeaseEpoch = 7, UserInputEpoch = LastKnownUserInputEpoch };
+        }
+        public void ReleaseDesktopLease(string? leaseId) => OnReleaseLease?.Invoke(leaseId);
         public BrokerResponse? ExecuteForegroundThroughBroker(BrokerRequest request, int timeoutMs = 10000) => null;
         public void NotifyAction(string actionText, string modeLabel, RectBox? monitorBounds = null, double? dpiScale = null) { }
         public void NotifyCursorVisual(string actionText, string modeLabel, int screenX, int screenY, RectBox? highlight = null, RectBox? monitorBounds = null, double? dpiScale = null) { }
@@ -225,19 +234,36 @@ internal static class V03AcceptanceTests
     public static async Task RunAllAsync(Action<string, Action> run, Func<string, Func<Task>, Task> runAsync, Action<bool, string> assert)
     {
         // --- A01 ---
-        run("A01: Staged UIA readback waits through 80ms delayed commit without triggering duplicate fallback", () =>
+        run("A01: Staged UIA readback catches 80ms & 130ms delayed commits and returns Unreadable on null readbacks", () =>
         {
             int elapsed = 0;
-            var res = TypeVerification.ProbeUiaValueStaged(
+            var res80 = TypeVerification.ProbeUiaValueStaged(
                 readValue: () => elapsed >= 80 ? "Hello World" : "",
                 beforeVal: "",
                 typedText: "Hello World",
                 textMode: "replace",
-                probeIncrementsMs: [15, 30, 55],
+                probeIncrementsMs: [15, 35, 60, 70],
                 sleep: ms => elapsed += ms);
+            assert(res80.Verdict == ValueReadbackVerdict.Matched, $"Expected Matched after 80ms delayed commit, got {res80.Verdict}");
 
-            assert(res.Verdict == ValueReadbackVerdict.Matched, $"Expected Matched after 80ms delayed commit, got {res.Verdict}");
-            assert(res.ProbesRun == 3 && res.TotalWaitMs == 100, $"Expected 3 probes (100ms), got {res.ProbesRun} ({res.TotalWaitMs}ms)");
+            // A01.130: 130ms delayed commit caught cleanly within 180ms default schedule
+            int elapsed130 = 0;
+            var res130 = TypeVerification.ProbeUiaValueStaged(
+                readValue: () => elapsed130 >= 130 ? "DelayedOK" : "",
+                beforeVal: "",
+                typedText: "DelayedOK",
+                textMode: "replace",
+                sleep: ms => elapsed130 += ms);
+            assert(res130.Verdict == ValueReadbackVerdict.Matched, $"A01.130: Expected Matched at 130ms, got {res130.Verdict}");
+
+            // A01.null: all null readbacks MUST return Unreadable (NEVER Unchanged!)
+            var resNull = TypeVerification.ProbeUiaValueStaged(
+                readValue: () => null,
+                beforeVal: "",
+                typedText: "Hello",
+                textMode: "replace",
+                sleep: _ => { });
+            assert(resNull.Verdict == ValueReadbackVerdict.Unreadable, $"A01.null: Expected Unreadable, got {resNull.Verdict}");
 
             // Partially changed value must return PartiallyChanged (never blind fallback!)
             var partial = TypeVerification.ProbeUiaValueStaged(
@@ -245,27 +271,30 @@ internal static class V03AcceptanceTests
                 beforeVal: "",
                 typedText: "Hello World",
                 textMode: "replace",
-                probeIncrementsMs: [15, 30, 55],
                 sleep: _ => { });
             assert(partial.Verdict == ValueReadbackVerdict.PartiallyChanged && partial.ProbesRun == 1,
                 $"Expected immediate PartiallyChanged stop, got {partial.Verdict} after {partial.ProbesRun}");
         });
 
         // --- A02 ---
-        run("A02: Value readback rejects no-op write even when original field already contains target text", () =>
+        run("A02: Value readback strictly rejects no-ops AND corrupted/double inserts (AXC, AXXB, AXY)", () =>
         {
-            // Original is "Hello", requested append "Hello", field stays "Hello" -> MUST NOT verify!
             var appendNoop = TypeVerification.EvaluateValueReadback("Hello", "Hello", "Hello", "append");
             assert(appendNoop == ValueReadbackVerdict.Unchanged, $"Append no-op must be Unchanged, got {appendNoop}");
 
             var insertNoop = TypeVerification.EvaluateValueReadback("Hello", "Hello", "Hello", "insert");
             assert(insertNoop == ValueReadbackVerdict.Unchanged, $"Insert no-op must be Unchanged, got {insertNoop}");
 
+            // A02.AXC / A02.AXXB / A02.AXY: corrupted or double-inserted results MUST return PartiallyChanged!
+            assert(TypeVerification.EvaluateValueReadback("AB", "AXC", "X", "insert") == ValueReadbackVerdict.PartiallyChanged, "AB+X->AXC must NOT match");
+            assert(TypeVerification.EvaluateValueReadback("AB", "AXXB", "X", "insert") == ValueReadbackVerdict.PartiallyChanged, "AB+X->AXXB must NOT match");
+            assert(TypeVerification.EvaluateValueReadback("AB", "AXY", "X", "insert") == ValueReadbackVerdict.PartiallyChanged, "AB+X->AXY must NOT match");
+
             var appendOk = TypeVerification.EvaluateValueReadback("Hello", "HelloHello", "Hello", "append");
             assert(appendOk == ValueReadbackVerdict.Matched, $"Append HelloHello must match, got {appendOk}");
 
-            var insertMiddleOk = TypeVerification.EvaluateValueReadback("AC", "ABC", "B", "insert");
-            assert(insertMiddleOk == ValueReadbackVerdict.Matched, $"Insert middle must match, got {insertMiddleOk}");
+            var insertMiddleOk = TypeVerification.EvaluateValueReadback("AB", "AXB", "X", "insert");
+            assert(insertMiddleOk == ValueReadbackVerdict.Matched, $"Insert AB->AXB must match, got {insertMiddleOk}");
         });
 
         // --- A03 ---
@@ -296,6 +325,11 @@ internal static class V03AcceptanceTests
             var unsafeRaw = TypeVerification.PlanMultilineStrategy("Line 1\nLine 2", "Codex", "Chrome_WidgetWin_1", "enter", pressEnter: false, allowSubmit: false, strictBackground: false);
             assert(unsafeRaw.Strategy == MultilineDeliveryStrategy.Unsupported && unsafeRaw.ErrorCode == "multiline_input_unsupported",
                 $"Raw Enter without allowSubmit must be rejected, got {unsafeRaw.Strategy}/{unsafeRaw.ErrorCode}");
+
+            // A03.unknown: unclassified custom chat editor with preserve + allowSubmit=false must NOT choose RawEnter!
+            var unknownEditor = TypeVerification.PlanMultilineStrategy("Line 1\nLine 2", "CustomChatApp", "CustomCanvasWnd", "preserve", pressEnter: false, allowSubmit: false, strictBackground: false);
+            assert(unknownEditor.Strategy == MultilineDeliveryStrategy.Unsupported && unknownEditor.ErrorCode == "multiline_input_unsupported",
+                $"A03.unknown: unclassified custom editor must not select RawEnter, got {unknownEditor.Strategy}");
         });
 
         // --- A04 ---
@@ -607,5 +641,294 @@ internal static class V03AcceptanceTests
                 try { if (File.Exists(auditPath)) File.Delete(auditPath); } catch { }
             }
         });
+
+        // --- P0-1, P0-2, P0-3 & Extended Audit Regression Suite ---
+        await runAsync("P0-1/P0-3: Revocable Broker guard aborts click & Unicode chunks on Stop, Expiry, Unregister, AgentPause & Sibling Focus Drift", async () =>
+        {
+            var scenarios = new[] { "stop", "expire", "disconnect", "agentPause", "focusDrift" };
+            foreach (var sc in scenarios)
+            {
+                var now = DateTime.UtcNow;
+                long monoMs = 1000;
+                var ownership = new FakeOwnershipSource();
+                var wins = new SimpleFocusWindowBackend();
+                var targetW = wins.Add(42, 71, "TargetApp", "Main", fg: true);
+                var siblingW = wins.Add(43, 71, "TargetApp", "SiblingSamePid", fg: false);
+                using var broker = new WinPilotBroker(ownership, () => now, enableWatchdog: false, monotonicMsProvider: () => monoMs);
+
+                var reg = broker.RegisterSession("Gemini", "gemini", 0, 0, attachOsProcessExitWatch: false);
+                var lease = broker.AcquireDesktopLease(reg.SessionId!, broker.InstanceId, targetW.Hwnd, 71, "TargetApp", 1000);
+                assert(lease.Ok, $"{sc}: lease acquire");
+                var tok = new ExecutionAuthorityToken
+                {
+                    BrokerInstanceId = broker.InstanceId,
+                    SessionId = reg.SessionId!,
+                    LeaseId = lease.LeaseId!,
+                    LeaseEpoch = lease.LeaseEpoch,
+                    CapturedUserInputEpoch = lease.UserInputEpoch,
+                    TargetHwnd = targetW.Hwnd,
+                    TargetPid = 71
+                };
+                var inputEng = new InputEngine(wins, new SimpleHud(), ownership, isBrokerExecutor: true);
+
+                int clickPairs = 0;
+                var clickOut = broker.ExecuteForegroundAuthoritative(tok, "click", abortCheck =>
+                {
+                    var pipeRes = InputEngine.RunCheckedClickPipeline(
+                        clicks: 1,
+                        getAbortCode: () => inputEng.GetMidActionAbortCode(tok.CapturedUserInputEpoch, true, abortCheck, targetW.Hwnd, checkForeground: true),
+                        sendMove: () => new InputEngine.InputSendOutcome(true),
+                        sendClickPair: () => { clickPairs++; return new InputEngine.InputSendOutcome(true); },
+                        sleep: _ =>
+                        {
+                            switch (sc)
+                            {
+                                case "stop": broker.TriggerUserEmergencyStop(); break;
+                                case "expire": monoMs += 1500; break;
+                                case "disconnect": broker.UnregisterSession(reg.SessionId!, "pipe_eof"); break;
+                                case "agentPause": broker.TriggerUserAgentPauseToggle(reg.SessionId!); break;
+                                case "focusDrift": wins.FocusWindow(siblingW.Hwnd); break;
+                            }
+                        });
+                    return new ActionResult { Success = pipeRes.ok, ErrorCode = pipeRes.errorCode };
+                });
+
+                assert(!clickOut.Success && clickPairs == 0, $"P0-1 ({sc}): click after gap MUST abort with 0 clicks, got success={clickOut.Success}, clicks={clickPairs}, code={clickOut.ErrorCode}");
+            }
+
+            // A05.stopGap: Emergency stop after Unicode chunk 1 aborts chunks 2 and 3
+            using (var broker = new WinPilotBroker(new FakeOwnershipSource(), enableWatchdog: false))
+            {
+                var reg = broker.RegisterSession("Gemini", "gemini", 0, 0, attachOsProcessExitWatch: false);
+                var lease = broker.AcquireDesktopLease(reg.SessionId!, broker.InstanceId, new IntPtr(42), 71, "TargetApp", 2000);
+                var tok = new ExecutionAuthorityToken
+                {
+                    BrokerInstanceId = broker.InstanceId,
+                    SessionId = reg.SessionId!,
+                    LeaseId = lease.LeaseId!,
+                    LeaseEpoch = lease.LeaseEpoch,
+                    CapturedUserInputEpoch = lease.UserInputEpoch,
+                    TargetHwnd = new IntPtr(42),
+                    TargetPid = 71
+                };
+                int chunks = 0;
+                var res = broker.ExecuteForegroundAuthoritative(tok, "type", abortCheck =>
+                {
+                    var o = InputEngine.RunCheckedUnicodePipeline(
+                        new string('A', 240), false, 96, new IntPtr(0x57000001),
+                        getAbortCode: abortCheck,
+                        sendChunk: _ => { chunks++; return new InputEngine.InputSendOutcome(true); },
+                        sleep: _ => broker.TriggerUserEmergencyStop());
+                    return new ActionResult { Success = o.ok, ErrorCode = o.errorCode };
+                });
+                assert(!res.Success && chunks == 1 && res.ErrorCode == "stopped_by_user",
+                    $"A05.stopGap: expected 1 chunk + stopped_by_user, got chunks={chunks}, code={res.ErrorCode}");
+            }
+
+            // P0-3 (C03.target & C03.pipePid): Broker rejects mismatched TargetPid even when HWND matches!
+            string pipeName = $"WinPilot.Broker.P03.{Guid.NewGuid():N}";
+            using (var broker = new WinPilotBroker(new FakeOwnershipSource(), enableWatchdog: false))
+            {
+                int mockExecs = 0;
+                using var srv = new BrokerPipeServer(broker, (req, tok, _) => { mockExecs++; return new ActionResult { Success = true }; }, pipeName: pipeName);
+                srv.Start();
+                await Task.Delay(40);
+                using var client = new BrokerClient(pipeName) { AgentName = "Gemini" };
+                assert(client.TryEnsureConnected(500), "Connect P0-3 pipe");
+                var lease = client.AcquireLease(new IntPtr(42), 71, "App", 2000);
+                assert(lease != null && lease.Ok, "Acquire PID 71 lease");
+
+                var okExec = client.ExecuteForegroundInput(new BrokerRequest
+                {
+                    LeaseId = lease!.LeaseId, LeaseEpoch = lease.LeaseEpoch, CapturedUserInputEpoch = lease.UserInputEpoch,
+                    TargetHwndHex = WindowManager.FormatHwnd(new IntPtr(42)), TargetPid = 71, InputAction = "click"
+                });
+                assert(okExec != null && okExec.Ok && mockExecs == 1, "Matching PID 71 must execute");
+
+                var badPidExec = client.ExecuteForegroundInput(new BrokerRequest
+                {
+                    LeaseId = lease.LeaseId, LeaseEpoch = lease.LeaseEpoch, CapturedUserInputEpoch = lease.UserInputEpoch,
+                    TargetHwndHex = WindowManager.FormatHwnd(new IntPtr(42)), TargetPid = 72, InputAction = "click"
+                });
+                assert(badPidExec != null && !badPidExec.Ok && badPidExec.ErrorCode == "target_conflict" && mockExecs == 1,
+                    $"C03.pipePid: mismatched PID 72 must be rejected with target_conflict, got ok={badPidExec?.Ok}, code={badPidExec?.ErrorCode}, execs={mockExecs}");
+            }
+        });
+
+        await runAsync("P0-2, C02.rollback, A01.expect & B01/B02/B04 extended regressions all pass", async () =>
+        {
+            // 1. C02.rollback: UTC jumped -60s while real time advances -> monotonic lease STILL expires!
+            var fakeUtc = DateTime.UtcNow;
+            using (var broker = new WinPilotBroker(new FakeOwnershipSource(), () => fakeUtc, enableWatchdog: false))
+            {
+                var reg = broker.RegisterSession("Gemini", "gemini", 0, 0, attachOsProcessExitWatch: false);
+                var lease = broker.AcquireDesktopLease(reg.SessionId!, broker.InstanceId, new IntPtr(42), 71, "App", 250);
+                var tok = new ExecutionAuthorityToken
+                {
+                    BrokerInstanceId = broker.InstanceId, SessionId = reg.SessionId!,
+                    LeaseId = lease.LeaseId!, LeaseEpoch = lease.LeaseEpoch,
+                    CapturedUserInputEpoch = lease.UserInputEpoch, TargetHwnd = new IntPtr(42), TargetPid = 71
+                };
+                fakeUtc = fakeUtc.AddSeconds(-60);
+                await Task.Delay(320);
+                var (valid, code, _) = broker.ValidateExecutionToken(tok);
+                assert(!valid && code == "lease_expired", $"C02.rollback: lease must expire monotonically even when UTC rolls back -60s, got valid={valid}, code={code}");
+            }
+
+            // 2. P0-2 (C03.noLease, C03.focus, C03.bgFocus, C03.restore, C05.agentPause, C05.restoreEpoch, A01.expect)
+            var wins = new SimpleFocusWindowBackend();
+            var wOrig = wins.Add(41, 70, "OrigApp", "Orig", fg: true);
+            var wTarget = wins.Add(42, 71, "TargetApp", "Target", fg: false);
+            var hud = new SimpleHud();
+            var input = new NoopInput();
+            var session = new PilotSession(wins, new NoopCapture(), new NoopUia(), input, hud);
+
+            // C03.noLease: HUD enabled + AcquireDesktopLease returns null -> fail-closed broker_unavailable!
+            hud.LeaseProvider = (_, _, _, _) => null;
+            var noLeaseBatch = await session.ExecuteBatchAsync([new BatchStep { Action = "click", X = 5, Y = 5 }], window: "TargetApp", snapshotAfter: false);
+            assert(!noLeaseBatch.Success && noLeaseBatch.ErrorCode == "broker_unavailable", $"C03.noLease must fail-closed, got {noLeaseBatch.ErrorCode}");
+
+            // C03.focus: rival holds lease -> window_control focus gets lease_busy!
+            hud.LeaseProvider = (_, _, _, _) => new BrokerResponse { Ok = false, BrokerInstanceId = "brk_test_01", ErrorCode = "lease_busy", Retryable = true };
+            var rivalFocus = session.WindowControl("focus", window: "TargetApp");
+            assert(!rivalFocus.Success && rivalFocus.ErrorCode == "lease_busy" && wins.ForegroundHwnd == wOrig.Hwnd,
+                $"C03.focus: rival focus must be blocked with lease_busy, got {rivalFocus.ErrorCode}");
+
+            // C03.bgFocus: mode=background batch with focus step -> blocked!
+            hud.LeaseProvider = null;
+            var bgFocusBatch = await session.ExecuteBatchAsync([new BatchStep { Action = "focus" }], window: "TargetApp", mode: "background", snapshotAfter: false);
+            assert(!bgFocusBatch.Success && bgFocusBatch.ErrorCode == "background_only_locked" && wins.ForegroundHwnd == wOrig.Hwnd,
+                $"C03.bgFocus: background batch focus step must be blocked, got {bgFocusBatch.ErrorCode}");
+
+            // C05.agentPause: single-agent UserPaused blocks background action too!
+            hud.StatusProvider = () => new HudStatusResponse
+            {
+                Ok = true, InstanceId = "brk_test_01", StateEpoch = 2,
+                Sessions = [new AgentSessionSummary { SessionId = hud.SessionId!, AgentName = "Gemini", Paused = true, UserPaused = true }]
+            };
+            var pausedBg = session.TypeText("hi", window: "TargetApp", mode: "background");
+            assert(!pausedBg.Success && pausedBg.ErrorCode == "paused_by_user", $"C05.agentPause must block background input, got {pausedBg.ErrorCode}");
+            hud.StatusProvider = null;
+
+            // C03.restore: focus restore MUST execute BEFORE ReleaseDesktopLease is called!
+            var order = new List<string>();
+            wins.FocusHistory.Clear();
+            hud.OnReleaseLease = _ => order.Add($"release(fg={wins.ForegroundHwnd})");
+            var restoreOrderBatch = await session.ExecuteBatchAsync(
+                [new BatchStep { Action = "click", X = 5, Y = 5, DelayAfterMs = 0 }],
+                window: "TargetApp",
+                snapshotAfter: false,
+                focusPolicy: new FocusPolicy { Scope = "batch", Restore = "if_safe", MaxLeaseMs = 2000 });
+            assert(restoreOrderBatch.Success && restoreOrderBatch.FocusRestored == true, "Restore order batch succeeds");
+            assert(order.Count == 1 && order[0] == $"release(fg={wOrig.Hwnd})", $"C03.restore: focus MUST restore BEFORE release, got {string.Join(",", order)}");
+
+            // C05.restoreEpoch: Broker UserInputEpoch advances during last step (with Ownership==null) -> MUST NOT restore focus!
+            hud.LastKnownUserInputEpoch = 100;
+            input.BeforeStep = () => hud.LastKnownUserInputEpoch = 101;
+            var epochRestoreBatch = await session.ExecuteBatchAsync(
+                [new BatchStep { Action = "click", X = 5, Y = 5, DelayAfterMs = 0 }],
+                window: "TargetApp",
+                snapshotAfter: false,
+                focusPolicy: new FocusPolicy { Scope = "batch", Restore = "if_safe", MaxLeaseMs = 2000 });
+            input.BeforeStep = null;
+            assert(epochRestoreBatch.FocusRestored == false && wins.ForegroundHwnd == wTarget.Hwnd,
+                $"C05.restoreEpoch: focus must NOT restore when Broker UserInputEpoch advanced, restored={epochRestoreBatch.FocusRestored}");
+
+            // A01.expect: explicit expect returning unsupported MUST fail step and stop batch!
+            wins.FocusWindow(wOrig.Hwnd);
+            var expectBatch = await session.ExecuteBatchAsync(
+                [
+                    new BatchStep { Action = "click", X = 5, Y = 5, DelayAfterMs = 0, Expect = new ExpectSpec { Kind = "value_equals", EqualsValue = "abc", TimeoutMs = 100 } },
+                    new BatchStep { Action = "click", X = 10, Y = 10, DelayAfterMs = 0 }
+                ],
+                window: "TargetApp",
+                snapshotAfter: false);
+            assert(!expectBatch.Success && expectBatch.CompletedSteps == 0 && expectBatch.ErrorCode == "expectation_unsupported",
+                $"A01.expect: unsupported explicit expect must fail step 1, got success={expectBatch.Success}, completed={expectBatch.CompletedSteps}, code={expectBatch.ErrorCode}");
+
+            // 3. B01.timeout + B02.small + B04.age on CaptureSessionPool!
+            var poolNow = DateTime.UtcNow;
+            MockCaptureProducer? prod = null;
+            using (var pool = new CaptureSessionPool(_ => prod = new MockCaptureProducer(64, 64), TimeSpan.FromSeconds(30), () => poolNow, enableIdleTimer: false))
+            {
+                var k = new CaptureKey(new IntPtr(0x9001), 501, 50001);
+                // 4 consecutive timeouts with zero frames arriving -> advancing clock +120s MUST idle-evict!
+                for (int i = 0; i < 4; i++)
+                    assert(pool.Capture(k, freshness: "latest", timeoutMs: 85) == null, "Timeout returns null");
+
+                poolNow = poolNow.AddSeconds(120);
+                pool.TriggerIdleSweep();
+                await Task.Delay(50);
+                assert(pool.GetMetrics().IdleEvictions >= 1 && pool.ActiveSessionCount == 0,
+                    $"B01.timeout: expected idle eviction after timeouts + 120s, evictions={pool.GetMetrics().IdleEvictions}, active={pool.ActiveSessionCount}");
+
+                // B02.small (64x64 cached, request expects 72x64 -> MUST NOT return stale 64x64!) & B04.age (2s-old source QPC frame -> MUST NOT hit 250ms cache!)
+                var k2 = new CaptureKey(new IntPtr(0x9002), 502, 50002);
+                long twoSecAgoQpc = Stopwatch.GetTimestamp() - (long)(2.0 * Stopwatch.Frequency);
+                var tFirst = Task.Run(() => pool.Capture(k2, freshness: "latest", timeoutMs: 500, expectedWidth: 64, expectedHeight: 64));
+                await Task.Delay(25);
+                prod!.PushFrame(33, 64, 64, twoSecAgoQpc);
+                var fFirst = await tFirst;
+                assert(fFirst != null, "Initial frame delivered");
+
+                // Requesting latest with 250ms maxAge on a 2s-old source QPC frame MUST miss cache (times out if no newer frame pushed)
+                var staleAge = pool.Capture(k2, freshness: "latest", timeoutMs: 90, maxFrameAgeMs: 250, expectedWidth: 64, expectedHeight: 64);
+                assert(staleAge == null, "B04.age: 2s-old source frame must NOT hit 250ms latest cache");
+
+                // Small 8px resize (expected 72x64 while cache holds 64x64) MUST NOT return stale 64x64!
+                prod.PushFrame(44, 64, 64, Stopwatch.GetTimestamp());
+                await Task.Delay(20);
+                var smallResizeMiss = pool.Capture(k2, freshness: "latest", timeoutMs: 90, expectedWidth: 72, expectedHeight: 64);
+                assert(smallResizeMiss == null, "B02.small: requesting 72x64 must NOT return stale 64x64 frame");
+            }
+
+            // 4. C03.engine: Real InputEngine with HUD enabled + AcquireDesktopLease=null MUST fail-closed (broker_unavailable), never bypassing locally!
+            var engHud = new SimpleHud { Enabled = true, LeaseProvider = (_, _, _, _) => null };
+            var engWins = new SimpleFocusWindowBackend();
+            var engWin = engWins.Add(0x3333, 88, "ChromeApp", "Tab", fg: false);
+            var realEngine = new InputEngine(engWins, engHud, new FakeOwnershipSource(), isBrokerExecutor: false);
+            var engineRes = realEngine.Hotkey(engWin.Hwnd, "Ctrl+S", mode: "foreground");
+            assert(!engineRes.Success && engineRes.ErrorCode == "broker_unavailable" && engWins.FocusHistory.Count == 0,
+                $"C03.engine: real InputEngine must fail-closed with broker_unavailable when Broker v2 lease is null, got {engineRes.ErrorCode}");
+
+            // 5. B04.binding: Cross-window batch pinned to Window A (seq=3) after Window B (seq=900) passes afterFrameSequence=3, NEVER 900!
+            var seqCap = new RecordingSeqCapture();
+            var seqWins = new SimpleFocusWindowBackend();
+            var winA = seqWins.Add(0x4100, 91, "WinA", "Window A", fg: false);
+            var winB = seqWins.Add(0x4200, 92, "WinB", "Window B", fg: true);
+            seqCap.SeqByHwnd[winA.Hwnd] = 3;
+            seqCap.SeqByHwnd[winB.Hwnd] = 900;
+            var seqSession = new PilotSession(seqWins, seqCap, new NoopUia(), new NoopInput(), new SimpleHud());
+            var snapA = await seqSession.SnapshotAsync(new SnapshotOptions { Window = "WinA", IncludeScreenshot = false, IncludeOcr = "always" });
+            var snapB = await seqSession.SnapshotAsync(new SnapshotOptions { Window = "WinB", IncludeScreenshot = false, IncludeOcr = "always" });
+            assert(snapA.FrameSequence == 3 && snapB.FrameSequence == 900, "Pre-batch sequences set");
+            seqCap.LastAfterSeq = -1;
+            var seqBatch = await seqSession.ExecuteBatchAsync(
+                [new BatchStep { Action = "click", X = 10, Y = 10, DelayAfterMs = 0 }],
+                snapshotId: snapA.SnapshotId,
+                snapshotAfter: true,
+                finalSnapshotOptions: new SnapshotOptions { IncludeScreenshot = true, IncludeOcr = "never" });
+            assert(seqBatch.Success && seqCap.LastAfterSeq == 3,
+                $"B04.binding: snapshotAfter for Window A must use Window A seq=3 (not Window B seq=900), got {seqCap.LastAfterSeq}");
+        });
+    }
+
+    private sealed class RecordingSeqCapture : ICaptureBackend
+    {
+        public bool IsWgcSupported => true;
+        public readonly Dictionary<IntPtr, long> SeqByHwnd = new();
+        public long? LastAfterSeq;
+        public CaptureFrame CaptureWindow(IntPtr hWnd, string preferredMethod = "auto", string? processName = null)
+            => CaptureWindow(hWnd, new CaptureRequestOptions(preferredMethod, processName));
+        public CaptureFrame CaptureWindow(IntPtr hWnd, CaptureRequestOptions options)
+        {
+            LastAfterSeq = options.AfterFrameSequence;
+            long seq = SeqByHwnd.TryGetValue(hWnd, out var s) ? s : 1;
+            byte[] b = new byte[16 * 16 * 4];
+            var bmp = BitmapSource.Create(16, 16, 96, 96, PixelFormats.Bgra32, null, b, 64);
+            bmp.Freeze();
+            return new CaptureFrame { Bitmap = bmp, BoundsScreen = new RectBox(0, 0, 800, 600), Method = "wgc", RawBgra = b, RawWidth = 16, RawHeight = 16, FrameSequence = seq };
+        }
+        public CaptureFrame CaptureMonitor(int? monitorIndex = null) => CaptureWindow(IntPtr.Zero);
     }
 }

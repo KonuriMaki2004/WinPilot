@@ -414,16 +414,34 @@ public sealed class PilotSession
                 };
             }
 
-            var (ok, pid, msg) = Windows.LaunchApp(target ?? string.Empty, arguments, background);
-            return new ActionResult
+            string? launchLeaseId = null;
+            if (!background && Hud.Enabled)
             {
-                Success = ok,
-                Action = "window_control:launch",
-                Delivery = background ? "background_launch" : "foreground_launch",
-                ErrorCode = ok ? null : "launch_failed",
-                Message = msg,
-                ElapsedMs = sw.ElapsedMilliseconds
-            };
+                var lr = Hud.AcquireDesktopLease(IntPtr.Zero, 0, target, BrokerIpcConstants.HardMaxDesktopLeaseMs);
+                if (lr == null)
+                    return Fail("window_control:launch", "broker_unavailable", "WinPilot Broker v2 did not grant a desktop lease for foreground launch.");
+                if (!lr.Ok || string.IsNullOrWhiteSpace(lr.LeaseId))
+                    return new ActionResult { Success = false, Action = "window_control:launch", Delivery = "blocked", ErrorCode = lr.ErrorCode ?? "lease_busy", Retryable = lr.Retryable, Message = lr.Message ?? "Desktop lease busy." };
+                launchLeaseId = lr.LeaseId;
+            }
+
+            try
+            {
+                var (ok, pid, msg) = Windows.LaunchApp(target ?? string.Empty, arguments, background);
+                return new ActionResult
+                {
+                    Success = ok,
+                    Action = "window_control:launch",
+                    Delivery = background ? "background_launch" : "foreground_launch",
+                    ErrorCode = ok ? null : "launch_failed",
+                    Message = msg,
+                    ElapsedMs = sw.ElapsedMilliseconds
+                };
+            }
+            finally
+            {
+                if (launchLeaseId != null) Hud.ReleaseDesktopLease(launchLeaseId);
+            }
         }
 
         if (!TryResolveTargetContext(snapshotId, window, pinnedBinding: null, out var binding, out _, out _, out _, out var err))
@@ -446,22 +464,60 @@ public sealed class PilotSession
             };
         }
 
-        bool success;
-        if (op == "move_resize")
+        // CRITICAL P0-2 (C03.focus): Acquiring/mutating desktop focus/window state MUST coordinate with Broker desktop lease!
+        string? wcLeaseId = null;
+        if (Hud.Enabled && op is "focus" or "restore" or "maximize" or "minimize" or "close" or "move_resize")
         {
-            var cur = Windows.BuildWindowInfo(binding.Hwnd);
-            if (cur == null)
-                return Fail("window_control:move_resize", "window_closed", "Target window is no longer available.");
-            success = Windows.MoveResizeWindow(
-                binding.Hwnd,
-                x ?? cur.Bounds.X,
-                y ?? cur.Bounds.Y,
-                width ?? cur.Bounds.Width,
-                height ?? cur.Bounds.Height);
+            var leaseResp = Hud.AcquireDesktopLease(binding.Hwnd, binding.ProcessId, binding.ProcessName, BrokerIpcConstants.HardMaxDesktopLeaseMs);
+            if (leaseResp == null)
+            {
+                var noLease = Fail($"window_control:{op}", "broker_unavailable", "WinPilot Broker v2 did not grant a desktop lease; refusing uncoordinated window control.");
+                noLease.TargetHwndHex = binding.HwndHex;
+                RecordActionAudit(noLease, binding);
+                return noLease;
+            }
+            if (!leaseResp.Ok || string.IsNullOrWhiteSpace(leaseResp.LeaseId))
+            {
+                var busy = new ActionResult
+                {
+                    Success = false,
+                    Action = $"window_control:{op}",
+                    Delivery = leaseResp.ErrorCode is "stopped_by_user" or "paused_by_user" ? "paused" : "blocked",
+                    ErrorCode = leaseResp.ErrorCode ?? "lease_busy",
+                    Retryable = leaseResp.Retryable,
+                    TargetHwndHex = binding.HwndHex,
+                    Message = leaseResp.Message ?? "Desktop exclusive lease is currently held by another agent.",
+                    ElapsedMs = sw.ElapsedMilliseconds
+                };
+                RecordActionAudit(busy, binding);
+                return busy;
+            }
+            wcLeaseId = leaseResp.LeaseId;
         }
-        else
+
+        bool success;
+        try
         {
-            success = Windows.SetWindowState(binding.Hwnd, op);
+            if (op == "move_resize")
+            {
+                var cur = Windows.BuildWindowInfo(binding.Hwnd);
+                if (cur == null)
+                    return Fail("window_control:move_resize", "window_closed", "Target window is no longer available.");
+                success = Windows.MoveResizeWindow(
+                    binding.Hwnd,
+                    x ?? cur.Bounds.X,
+                    y ?? cur.Bounds.Y,
+                    width ?? cur.Bounds.Width,
+                    height ?? cur.Bounds.Height);
+            }
+            else
+            {
+                success = Windows.SetWindowState(binding.Hwnd, op);
+            }
+        }
+        finally
+        {
+            if (wcLeaseId != null) Hud.ReleaseDesktopLease(wcLeaseId);
         }
 
         var wcRes = new ActionResult
@@ -941,37 +997,46 @@ public sealed class PilotSession
         long? baselineUserEpoch = Ownership?.UserInputEpoch;
         var leaseClock = Stopwatch.StartNew();
 
-        if (!strictBgBatch && pinnedBinding != null)
+        if (!strictBgBatch && pinnedBinding != null && Hud.Enabled)
         {
             var leaseResp = Hud.AcquireDesktopLease(pinnedBinding.Hwnd, pinnedBinding.ProcessId, pinnedBinding.ProcessName, maxLeaseMs);
-            if (leaseResp != null)
+            if (leaseResp == null)
             {
-                if (!leaseResp.Ok || string.IsNullOrWhiteSpace(leaseResp.LeaseId))
-                {
-                    batch.Success = false;
-                    batch.ErrorCode = leaseResp.ErrorCode ?? "lease_busy";
-                    batch.Retryable = leaseResp.Retryable;
-                    batch.Message = leaseResp.Message ?? "Desktop exclusive lease rejected by Broker.";
-                    batch.StepResults.Add(Fail("batch", batch.ErrorCode, batch.Message));
-                    batch.ElapsedMs = sw.ElapsedMilliseconds;
-                    return batch;
-                }
-
-                leasedId = leaseResp.LeaseId;
-                batch.LeaseEpoch = leaseResp.LeaseEpoch;
-                baselineUserEpoch ??= leaseResp.UserInputEpoch;
-                brokerToken = new ExecutionAuthorityToken
-                {
-                    BrokerInstanceId = leaseResp.BrokerInstanceId ?? string.Empty,
-                    SessionId = leaseResp.SessionId ?? string.Empty,
-                    LeaseId = leaseResp.LeaseId,
-                    LeaseEpoch = leaseResp.LeaseEpoch,
-                    CapturedUserInputEpoch = baselineUserEpoch.Value,
-                    TargetHwnd = pinnedBinding.Hwnd,
-                    TargetPid = pinnedBinding.ProcessId,
-                    AbortOnUserInput = abortOnUser
-                };
+                // CRITICAL P0-2 (C03.noLease): When HUD/Broker is enabled, NEVER execute foreground batch without an explicit Broker lease!
+                batch.Success = false;
+                batch.ErrorCode = "broker_unavailable";
+                batch.Retryable = false;
+                batch.Message = "WinPilot Broker v2 did not grant a desktop lease; batch aborted fail-closed.";
+                batch.StepResults.Add(Fail("batch", "broker_unavailable", batch.Message));
+                batch.ElapsedMs = sw.ElapsedMilliseconds;
+                return batch;
             }
+
+            if (!leaseResp.Ok || string.IsNullOrWhiteSpace(leaseResp.LeaseId))
+            {
+                batch.Success = false;
+                batch.ErrorCode = leaseResp.ErrorCode ?? "lease_busy";
+                batch.Retryable = leaseResp.Retryable;
+                batch.Message = leaseResp.Message ?? "Desktop exclusive lease rejected by Broker.";
+                batch.StepResults.Add(Fail("batch", batch.ErrorCode, batch.Message));
+                batch.ElapsedMs = sw.ElapsedMilliseconds;
+                return batch;
+            }
+
+            leasedId = leaseResp.LeaseId;
+            batch.LeaseEpoch = leaseResp.LeaseEpoch;
+            baselineUserEpoch ??= leaseResp.UserInputEpoch;
+            brokerToken = new ExecutionAuthorityToken
+            {
+                BrokerInstanceId = leaseResp.BrokerInstanceId ?? string.Empty,
+                SessionId = leaseResp.SessionId ?? string.Empty,
+                LeaseId = leaseResp.LeaseId,
+                LeaseEpoch = leaseResp.LeaseEpoch,
+                CapturedUserInputEpoch = baselineUserEpoch.Value,
+                TargetHwnd = pinnedBinding.Hwnd,
+                TargetPid = pinnedBinding.ProcessId,
+                AbortOnUserInput = abortOnUser
+            };
         }
 
         try
@@ -1049,7 +1114,7 @@ public sealed class PilotSession
                     "scroll" => ScrollInternal(step.Direction ?? "down", step.Amount, step.RefId, step.X, step.Y, "snapshot", window, mode, snapshotId, pinnedBinding, hudInstanceId, fgCtx),
                     "drag" => DragInternal(step.X ?? 0, step.Y ?? 0, step.ToX ?? 0, step.ToY ?? 0, "snapshot", window, mode, snapshotId, pinnedBinding, hudInstanceId, fgCtx),
                     "wait" => await WaitInternalAsync(step.WaitForText, step.TimeoutMs, window, snapshotId, pinnedBinding, hudInstanceId),
-                    "focus" => FocusTargetInternal(window, snapshotId, pinnedBinding, hudInstanceId),
+                    "focus" => FocusTargetInternal(window, mode, snapshotId, pinnedBinding, hudInstanceId, brokerToken),
                     _ => Fail(step.Action, "unknown_action", $"Unknown batch action '{step.Action}'.")
                 };
 
@@ -1081,7 +1146,8 @@ public sealed class PilotSession
             }
 
             long actionsCompletedQpc = Stopwatch.GetTimestamp();
-            long prevFrameSeq = _latestEntry?.Snapshot.FrameSequence ?? 0;
+            // CRITICAL (B04.binding): Resolve previous FrameSequence strictly for pinnedBinding.Hwnd, NEVER _latestEntry from another window!
+            long prevFrameSeq = GetLastFrameSequenceForWindow(snapshotId, pinnedBinding);
 
             batch.Success = true;
             if (snapshotAfter)
@@ -1106,29 +1172,57 @@ public sealed class PilotSession
         }
         finally
         {
-            if (leasedId != null)
+            // CRITICAL P0-2 (C03.restore, C05.afterStep, C05.restoreEpoch):
+            // 1. Focus restore MUST occur BEFORE releasing the desktop lease (never after handoff to another agent!)
+            // 2. NEVER restore focus if batch failed, user stopped/paused, or Broker UserInputEpoch advanced!
+            if (isBatchFocusScope && wantConditionalRestore && focusWasChangedForBatch && originalFg != null && pinnedBinding != null)
             {
-                Hud.ReleaseDesktopLease(leasedId);
-            }
+                bool canRestore = batch.Success && !userInterrupted;
 
-            // Conditional safe focus restoration: ONLY restore if scope=batch, restore=if_safe,
-            // we actually switched focus, user NEVER intervened, original window is still alive
-            // with same PID, AND current foreground is STILL our pinned target!
-            if (isBatchFocusScope && wantConditionalRestore && focusWasChangedForBatch && !userInterrupted && originalFg != null && pinnedBinding != null)
-            {
-                bool userFree = !(abortOnUser && Ownership != null && baselineUserEpoch.HasValue && Ownership.HasUserIntervenedSince(baselineUserEpoch.Value));
-                var curFg = Windows.GetForegroundWindowInfo();
-                bool stillOnTarget = curFg != null && curFg.Hwnd == pinnedBinding.Hwnd;
-                bool origAlive = Windows.IsWindowAlive(originalFg.Hwnd, originalFg.ProcessId);
-
-                if (userFree && stillOnTarget && origAlive)
+                if (canRestore && abortOnUser && Ownership != null && baselineUserEpoch.HasValue)
                 {
-                    batch.FocusRestored = Windows.FocusWindow(originalFg.Hwnd);
+                    canRestore = Ownership.IsHealthy && !Ownership.HasUserIntervenedSince(baselineUserEpoch.Value);
+                }
+
+                if (canRestore)
+                {
+                    var liveGuard = Hud.GetGuardStatus();
+                    if (liveGuard == null || !liveGuard.Ok ||
+                        liveGuard.Stopped || liveGuard.UserStopped ||
+                        liveGuard.Paused || liveGuard.UserPaused ||
+                        IsCurrentSessionPaused(liveGuard))
+                    {
+                        canRestore = false;
+                    }
+                    else
+                    {
+                        // Catch Broker-side user input takeover even when local Ownership == null (C05.restoreEpoch!)
+                        if (abortOnUser && baselineUserEpoch.HasValue && liveGuard.UserInputEpoch > 0 && liveGuard.UserInputEpoch != baselineUserEpoch.Value)
+                            canRestore = false;
+
+                        // Confirm we still hold the active lease before mutating focus!
+                        if (leasedId != null && liveGuard.ActiveLease != null &&
+                            !string.Equals(liveGuard.ActiveLease.LeaseId, leasedId, StringComparison.Ordinal))
+                            canRestore = false;
+                    }
+                }
+
+                if (canRestore)
+                {
+                    var curFg = Windows.GetForegroundWindowInfo();
+                    bool stillOnTarget = curFg != null && curFg.Hwnd == pinnedBinding.Hwnd;
+                    bool origAlive = Windows.IsWindowAlive(originalFg.Hwnd, originalFg.ProcessId);
+                    batch.FocusRestored = (stillOnTarget && origAlive) && Windows.FocusWindow(originalFg.Hwnd);
                 }
                 else
                 {
                     batch.FocusRestored = false;
                 }
+            }
+
+            if (leasedId != null)
+            {
+                Hud.ReleaseDesktopLease(leasedId);
             }
         }
     }
@@ -1313,12 +1407,42 @@ public sealed class PilotSession
         return true;
     }
 
-    private ActionResult FocusTargetInternal(string? window, string? snapshotId, TargetBinding? pinnedBinding, string? expectedHudInstance)
+    private long GetLastFrameSequenceForWindow(string? snapshotId, TargetBinding? binding)
+    {
+        if (binding == null) return 0;
+
+        if (!string.IsNullOrWhiteSpace(snapshotId) &&
+            _snapshotRing.TryGetValue(snapshotId.Trim(), out var byId) &&
+            byId.Binding?.Hwnd == binding.Hwnd)
+        {
+            return byId.Snapshot.FrameSequence;
+        }
+
+        SnapshotCacheEntry? latestForWin = null;
+        foreach (var entry in _snapshotRing.Values)
+        {
+            if (entry.Binding?.Hwnd == binding.Hwnd &&
+                (latestForWin == null || entry.Snapshot.TimestampUtc >= latestForWin.Snapshot.TimestampUtc))
+            {
+                latestForWin = entry;
+            }
+        }
+        return latestForWin?.Snapshot.FrameSequence ?? 0;
+    }
+
+    private ActionResult FocusTargetInternal(
+        string? window,
+        string? mode,
+        string? snapshotId,
+        TargetBinding? pinnedBinding,
+        string? expectedHudInstance,
+        ExecutionAuthorityToken? activeBatchToken)
     {
         if (TryGetGuardFailure("focus", out var blocked, out bool bgLock, out _, expectedHudInstance))
             return blocked;
 
-        if (bgLock)
+        bool strictBg = bgLock || string.Equals(mode ?? _defaultMode, "background", StringComparison.OrdinalIgnoreCase);
+        if (strictBg)
         {
             return new ActionResult
             {
@@ -1326,7 +1450,7 @@ public sealed class PilotSession
                 Action = "focus",
                 Delivery = "blocked",
                 ErrorCode = "background_only_locked",
-                Message = "Focusing a window is blocked while background-only lock is active."
+                Message = "Focusing a window is blocked in background mode or while background-only lock is active."
             };
         }
 
@@ -1336,17 +1460,35 @@ public sealed class PilotSession
         if (binding == null || binding.Hwnd == IntPtr.Zero)
             return Fail("focus", "window_not_found", "No target window to focus.");
 
-        bool ok = Windows.FocusWindow(binding.Hwnd);
-        return new ActionResult
+        string? adHocLeaseId = null;
+        if (Hud.Enabled && activeBatchToken == null)
         {
-            Success = ok,
-            Action = "focus",
-            Delivery = "foreground_direct",
-            TargetHwndHex = binding.HwndHex,
-            ErrorCode = ok ? null : "focus_failed",
-            Message = ok ? $"Focused window {binding.HwndHex}." : $"Failed to focus window {binding.HwndHex}.",
-            Verification = new VerificationResult { Status = ok ? "verified" : "failed", Method = "focus_check" }
-        };
+            var leaseResp = Hud.AcquireDesktopLease(binding.Hwnd, binding.ProcessId, binding.ProcessName, BrokerIpcConstants.HardMaxDesktopLeaseMs);
+            if (leaseResp == null)
+                return Fail("focus", "broker_unavailable", "WinPilot Broker v2 did not grant a desktop lease for focus.");
+            if (!leaseResp.Ok || string.IsNullOrWhiteSpace(leaseResp.LeaseId))
+                return new ActionResult { Success = false, Action = "focus", Delivery = "blocked", ErrorCode = leaseResp.ErrorCode ?? "lease_busy", Retryable = leaseResp.Retryable, TargetHwndHex = binding.HwndHex, Message = leaseResp.Message ?? "Desktop lease busy." };
+            adHocLeaseId = leaseResp.LeaseId;
+        }
+
+        try
+        {
+            bool ok = Windows.FocusWindow(binding.Hwnd);
+            return new ActionResult
+            {
+                Success = ok,
+                Action = "focus",
+                Delivery = "foreground_direct",
+                TargetHwndHex = binding.HwndHex,
+                ErrorCode = ok ? null : "focus_failed",
+                Message = ok ? $"Focused window {binding.HwndHex}." : $"Failed to focus window {binding.HwndHex}.",
+                Verification = new VerificationResult { Status = ok ? "verified" : "failed", Method = "focus_check" }
+            };
+        }
+        finally
+        {
+            if (adHocLeaseId != null) Hud.ReleaseDesktopLease(adHocLeaseId);
+        }
     }
 
     private bool TryGetGuardFailure(
@@ -1406,7 +1548,7 @@ public sealed class PilotSession
             };
             return true;
         }
-        if (status.Paused || status.UserPaused)
+        if (status.Paused || status.UserPaused || IsCurrentSessionPaused(status))
         {
             failure = new ActionResult
             {
@@ -1414,10 +1556,27 @@ public sealed class PilotSession
                 Action = action,
                 Delivery = "paused",
                 ErrorCode = "paused_by_user",
-                Message = "User paused WinPilot on the HUD. Wait for the user to click Resume before sending further actions."
+                Message = "User paused WinPilot (or paused this agent session) on the HUD. Wait for the user to click Resume before sending further actions."
             };
             return true;
         }
+        return false;
+    }
+
+    private bool IsCurrentSessionPaused(HudStatusResponse status)
+    {
+        if (status.Sessions == null || status.Sessions.Count == 0) return false;
+
+        if (!string.IsNullOrWhiteSpace(Hud.SessionId))
+        {
+            var byId = status.Sessions.FirstOrDefault(s => string.Equals(s.SessionId, Hud.SessionId, StringComparison.Ordinal));
+            if (byId != null) return byId.Paused || byId.UserPaused;
+        }
+
+        var byName = status.Sessions.Where(s => string.Equals(s.AgentName, Hud.AgentName, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (byName.Count == 1)
+            return byName[0].Paused || byName[0].UserPaused;
+
         return false;
     }
 
@@ -1480,11 +1639,16 @@ public sealed class PilotSession
         {
             var l2 = EvaluateExpect(binding, uiaEl, expect, vsw);
             res.Verification = l2;
-            if (l2.Status == "failed")
+            if (l2.Status is "failed" or "unsupported" or "unknown")
             {
                 res.Success = false;
-                res.ErrorCode = "expectation_failed";
-                res.Message = $"Action delivered, but expectation '{expect.Kind}' failed: {l2.Detail}";
+                res.ErrorCode = l2.Status switch
+                {
+                    "unsupported" => "expectation_unsupported",
+                    "unknown" => "expectation_unknown",
+                    _ => "expectation_failed"
+                };
+                res.Message = $"Action delivered, but explicit expectation '{expect.Kind}' did not verify ({l2.Status}): {l2.Detail}";
             }
             return;
         }

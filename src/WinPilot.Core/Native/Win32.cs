@@ -545,6 +545,9 @@ public static class Win32
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr GetModuleHandleW(string? lpModuleName);
 
+    [DllImport("user32.dll")]
+    public static extern uint GetClipboardSequenceNumber();
+
     public static long TryGetProcessCreationTicks(uint pid)
     {
         if (pid == 0) return 0;

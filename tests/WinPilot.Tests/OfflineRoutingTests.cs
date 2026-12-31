@@ -202,7 +202,23 @@ internal static class OfflineRoutingTests
         public HudStatusResponse? GetStatus() => GuardProvider();
         public HudStatusResponse? GetGuardStatus() => GuardProvider();
         public HudStatusResponse? Send(HudCommand cmd, int timeoutMs = 300) => GuardProvider();
-        public BrokerResponse? AcquireDesktopLease(IntPtr targetHwnd, int targetPid, string? targetProcess, int ttlMs = 3000) => null;
+        public BrokerResponse? AcquireDesktopLease(IntPtr targetHwnd, int targetPid, string? targetProcess, int ttlMs = 3000)
+        {
+            var st = GuardProvider();
+            if (st == null || !st.Ok) return null;
+            if (st.Stopped || st.UserStopped) return new BrokerResponse { Ok = false, BrokerInstanceId = st.InstanceId, ErrorCode = "stopped_by_user" };
+            if (st.Paused || st.UserPaused) return new BrokerResponse { Ok = false, BrokerInstanceId = st.InstanceId, ErrorCode = "paused_by_user" };
+            if (st.BackgroundOnlyLock || st.UserBackgroundOnlyLock) return new BrokerResponse { Ok = false, BrokerInstanceId = st.InstanceId, ErrorCode = "background_only_locked" };
+            return new BrokerResponse
+            {
+                Ok = true,
+                BrokerInstanceId = st.InstanceId ?? "hud_inst_1",
+                SessionId = SessionId,
+                LeaseId = "lease_mock_1",
+                LeaseEpoch = 1,
+                UserInputEpoch = 1
+            };
+        }
         public void ReleaseDesktopLease(string? leaseId) { }
         public BrokerResponse? ExecuteForegroundThroughBroker(BrokerRequest request, int timeoutMs = 10000) => null;
         public void NotifyAction(string actionText, string modeLabel, RectBox? monitorBounds = null, double? dpiScale = null) { }
@@ -327,12 +343,14 @@ internal static class OfflineRoutingTests
             assert(!badOk.Success && badOk.ErrorCode == "hud_unavailable", $"Expected hud_unavailable on Ok=false, got {badOk.ErrorCode}");
 
             // 4. HUD instance restart mid-batch aborts fail-closed
-            int callNo = 0;
-            hud.GuardProvider = () => new HudStatusResponse { Ok = true, InstanceId = (++callNo <= 2) ? "hud_old" : "hud_restarted" };
+            string currentHudInst = "hud_old";
+            hud.GuardProvider = () => new HudStatusResponse { Ok = true, InstanceId = currentHudInst };
+            input.OnAction = (_, _) => currentHudInst = "hud_restarted";
             var restartBatch = await session.ExecuteBatchAsync(
                 [new BatchStep { Action = "click", RefId = "e1", DelayAfterMs = 0 }, new BatchStep { Action = "hotkey", Keys = "Ctrl+S", DelayAfterMs = 0 }],
                 snapshotId: snapA.SnapshotId,
                 snapshotAfter: false);
+            input.OnAction = null;
             assert(!restartBatch.Success && restartBatch.ErrorCode == "hud_restarted", $"Expected hud_restarted mid-batch, got {restartBatch.ErrorCode}");
             assert(input.Calls.Count == 1, $"Expected only first step before HUD restart, got {input.Calls.Count}");
         });

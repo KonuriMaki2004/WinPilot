@@ -31,15 +31,25 @@ public readonly record struct StagedProbeResult(
 
 /// <summary>
 /// Pure, deterministic verification & recovery logic for TypeText:
-/// - Exact expected-value semantics for replace / append / insert (A02: never fooled by Contains!)
-/// - Staged async readback probing at 15ms, 45ms, 100ms (A01: zero duplicate input on delayed UIA!)
-/// - Safe multiline strategy planning (A03: never turns embedded '\n' into accidental chat submit!)
+/// - Exact expected-value semantics for replace / append / insert (A02: never fooled by Contains or double-insert AXXB/AXC!)
+/// - Staged async readback probing at 15ms, 50ms, 110ms, 180ms (A01: catches 130ms delayed commits & returns Unreadable on null!)
+/// - Safe multiline strategy planning (A03: never emits bare VK_RETURN on chat/Electron/unclassified editors unless allowSubmit=true)
 /// - Per-session control capability cache for controls proven to ignore UIA ValuePattern.
 /// </summary>
 public static class TypeVerification
 {
-    // Incremental sleeps summing to 15ms, 45ms, 100ms
-    public static readonly int[] DefaultProbeIncrementsMs = [15, 30, 55];
+    // Incremental sleeps summing to 15ms, 50ms, 110ms, 180ms (fast Win32/Qt controls exit immediately at 15ms!)
+    public static readonly int[] DefaultProbeIncrementsMs = [15, 35, 60, 70];
+
+    private static readonly HashSet<string> KnownSafePlainMultilineClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Notepad", "Edit", "RichEdit20W", "RichEditD2DPT", "RICHEDIT50W", "Scintilla", "WordPadClass", "ConsoleWindowClass"
+    };
+
+    private static readonly HashSet<string> KnownSafePlainMultilineProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "notepad", "notepad++", "wordpad"
+    };
 
     private static readonly ConcurrentDictionary<string, int> UnreliableValuePatternCounts = new(StringComparer.OrdinalIgnoreCase);
 
@@ -49,7 +59,7 @@ public static class TypeVerification
     /// <summary>
     /// Evaluates whether afterVal matches the expected result of applying typedText to beforeVal
     /// under the specified textMode ("replace" | "append" | "insert").
-    /// Strictly rejects no-op writes even when beforeVal already contained typedText (A02).
+    /// Strictly rejects no-op writes (A02), partial overwrites (AXC), extra suffix (AXY), and duplicate writes (AXXB).
     /// </summary>
     public static ValueReadbackVerdict EvaluateValueReadback(
         string? beforeVal,
@@ -87,30 +97,40 @@ public static class TypeVerification
                 if (string.Equals(after, before, StringComparison.Ordinal))
                     return ValueReadbackVerdict.Unchanged;
 
-                // Exact single insertion anywhere in before: length increases by typed.Length and removing typed once yields before
-                if (after.Length == before.Length + typed.Length)
-                {
-                    int searchIdx = 0;
-                    while (searchIdx <= after.Length - typed.Length)
-                    {
-                        int pos = after.IndexOf(typed, searchIdx, StringComparison.Ordinal);
-                        if (pos < 0) break;
-                        string reconstructed = after.Remove(pos, typed.Length);
-                        if (string.Equals(reconstructed, before, StringComparison.Ordinal))
-                            return ValueReadbackVerdict.Matched;
-                        searchIdx = pos + 1;
-                    }
-                }
+                // STRICT exact single-insertion proof: removing ONE occurrence of typed MUST reconstruct before exactly!
+                // Rejects AXC (deleted B), AXXB (duplicate X), AXY (corrupted suffix) cleanly as PartiallyChanged.
+                if (MatchesSingleInsertionExact(before, after, typed))
+                    return ValueReadbackVerdict.Matched;
 
-                // Rich editors may add trailing newline or normalize whitespace while still inserting a fresh occurrence
-                if (after.Length > before.Length &&
-                    CountOccurrences(after, typed) > CountOccurrences(before, typed))
+                // Allow at most a single trailing '\n' normalization from rich editors, STILL requiring exact reconstruction!
+                string beforeTrimmed = before.TrimEnd('\n');
+                string afterTrimmed = after.TrimEnd('\n');
+                if ((after.Length - afterTrimmed.Length) <= 1 &&
+                    MatchesSingleInsertionExact(beforeTrimmed, afterTrimmed, typed))
                 {
                     return ValueReadbackVerdict.Matched;
                 }
 
                 return ValueReadbackVerdict.PartiallyChanged;
         }
+    }
+
+    private static bool MatchesSingleInsertionExact(string before, string after, string typed)
+    {
+        if (after.Length != before.Length + typed.Length)
+            return false;
+
+        int searchIdx = 0;
+        while (searchIdx <= after.Length - typed.Length)
+        {
+            int pos = after.IndexOf(typed, searchIdx, StringComparison.Ordinal);
+            if (pos < 0) break;
+            string reconstructed = after.Remove(pos, typed.Length);
+            if (string.Equals(reconstructed, before, StringComparison.Ordinal))
+                return true;
+            searchIdx = pos + 1;
+        }
+        return false;
     }
 
     public static StagedProbeResult ProbeUiaValueStaged(
@@ -125,6 +145,7 @@ public static class TypeVerification
         Action<int> waiter = sleep ?? Thread.Sleep;
         int totalWait = 0;
         string? lastObs = null;
+        bool sawAnyReadableValue = false;
 
         for (int i = 0; i < increments.Length; i++)
         {
@@ -148,12 +169,29 @@ public static class TypeVerification
             if (verdict == ValueReadbackVerdict.Matched)
                 return new StagedProbeResult(ValueReadbackVerdict.Matched, lastObs, i + 1, totalWait);
 
-            // If value changed partially (neither original nor expected), NEVER blind-fallback (prevents double-typing corruption!)
+            // Partially changed value: stop immediately so we NEVER trigger duplicate fallback!
             if (verdict == ValueReadbackVerdict.PartiallyChanged)
                 return new StagedProbeResult(ValueReadbackVerdict.PartiallyChanged, lastObs, i + 1, totalWait);
+
+            if (verdict != ValueReadbackVerdict.Unreadable)
+                sawAnyReadableValue = true;
         }
 
-        return new StagedProbeResult(ValueReadbackVerdict.Unchanged, lastObs, increments.Length, totalWait);
+        // CRITICAL (A01.null): If every probe returned null/Unreadable, NEVER classify as Unchanged (no blind replay)!
+        return new StagedProbeResult(
+            sawAnyReadableValue ? ValueReadbackVerdict.Unchanged : ValueReadbackVerdict.Unreadable,
+            lastObs,
+            increments.Length,
+            totalWait);
+    }
+
+    public static bool IsKnownSafePlainMultilineControl(string? processName, string? windowClassName)
+    {
+        if (!string.IsNullOrWhiteSpace(processName) && KnownSafePlainMultilineProcesses.Contains(processName))
+            return true;
+        if (!string.IsNullOrWhiteSpace(windowClassName) && KnownSafePlainMultilineClasses.Contains(windowClassName))
+            return true;
+        return false;
     }
 
     public static MultilinePlan PlanMultilineStrategy(
@@ -178,33 +216,59 @@ public static class TypeVerification
                 "Multiline text rejected by newlinePolicy='reject'.");
         }
 
-        bool isChatOrModernUi = pressEnter || InputEngine.IsUnreliableForBackgroundPost(processName, windowClassName);
+        bool isKnownModernChat = pressEnter || InputEngine.IsUnreliableForBackgroundPost(processName, windowClassName);
+        bool isKnownPlainEditor = !pressEnter && IsKnownSafePlainMultilineControl(processName, windowClassName);
 
         if (policy == "enter")
         {
-            if (isChatOrModernUi && !allowSubmit)
+            if (!isKnownPlainEditor && !allowSubmit)
             {
                 return new MultilinePlan(
                     MultilineDeliveryStrategy.Unsupported,
                     "multiline_input_unsupported",
-                    "Raw Enter for embedded newlines may accidentally submit messages in modern/chat editors; use newlinePolicy='preserve' (Shift+Enter) or pass allowSubmit=true.");
+                    "Raw Enter for embedded newlines may accidentally submit messages; pass newlinePolicy='shift_enter' or allowSubmit=true.");
             }
             return new MultilinePlan(MultilineDeliveryStrategy.RawEnter);
         }
 
-        // "preserve" or "shift_enter"
-        if (strictBackground && isChatOrModernUi)
+        if (policy == "shift_enter")
         {
-            return new MultilinePlan(
-                MultilineDeliveryStrategy.Unsupported,
-                "multiline_input_unsupported",
-                "Cannot guarantee safe non-submitting multiline input in strict background mode for this window class.");
+            if (strictBackground)
+            {
+                return new MultilinePlan(
+                    MultilineDeliveryStrategy.Unsupported,
+                    "multiline_input_unsupported",
+                    "Shift+Enter multiline input requires foreground keyboard injection and cannot run in strict background mode.");
+            }
+            return new MultilinePlan(MultilineDeliveryStrategy.ShiftEnter);
         }
 
-        if (isChatOrModernUi || policy == "shift_enter")
-            return new MultilinePlan(MultilineDeliveryStrategy.ShiftEnter);
+        // policy == "preserve" (default):
+        // - Known plain editors (Notepad/Edit/Scintilla): safe RawEnter
+        // - Known Electron/Chromium/Qt/chat editors: safe Shift+Enter (unless strictBackground)
+        // - Unclassified/unknown custom editors with allowSubmit=false (A03.unknown): refuse bare Enter!
+        if (isKnownPlainEditor)
+            return new MultilinePlan(MultilineDeliveryStrategy.RawEnter);
 
-        return new MultilinePlan(MultilineDeliveryStrategy.RawEnter);
+        if (isKnownModernChat)
+        {
+            if (strictBackground)
+            {
+                return new MultilinePlan(
+                    MultilineDeliveryStrategy.Unsupported,
+                    "multiline_input_unsupported",
+                    "Cannot guarantee safe non-submitting multiline input in strict background mode for this window class.");
+            }
+            return new MultilinePlan(MultilineDeliveryStrategy.ShiftEnter);
+        }
+
+        if (allowSubmit)
+            return new MultilinePlan(MultilineDeliveryStrategy.RawEnter);
+
+        return new MultilinePlan(
+            MultilineDeliveryStrategy.Unsupported,
+            "multiline_input_unsupported",
+            "Target editor class is unclassified for multiline newline safety; pass newlinePolicy='shift_enter' or allowSubmit=true explicitly.");
     }
 
     public static string BuildControlCapabilityKey(string? processName, string? windowClass, string? controlType, string? automationId)
@@ -226,16 +290,4 @@ public static class TypeVerification
     }
 
     public static void ClearCapabilityCacheForTest() => UnreliableValuePatternCounts.Clear();
-
-    private static int CountOccurrences(string haystack, string needle)
-    {
-        if (string.IsNullOrEmpty(needle)) return 0;
-        int count = 0, idx = 0;
-        while ((idx = haystack.IndexOf(needle, idx, StringComparison.Ordinal)) >= 0)
-        {
-            count++;
-            idx += needle.Length;
-        }
-        return count;
-    }
 }

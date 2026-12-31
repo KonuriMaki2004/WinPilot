@@ -112,6 +112,7 @@ public sealed class CaptureSessionPool : IDisposable
         public required long MinGeneration { get; init; }
         public int? RequiredWidth { get; init; }
         public int? RequiredHeight { get; init; }
+        public required DateTime DeadlineUtc { get; init; }
         public required TaskCompletionSource<PooledFrameSnapshot?> Tcs { get; init; }
     }
 
@@ -129,6 +130,7 @@ public sealed class CaptureSessionPool : IDisposable
 
     private sealed record FrameReadyOp(SessionEntry Entry, long Generation) : PoolOp;
     private sealed record SourceClosedOp(SessionEntry Entry) : PoolOp;
+    private sealed record PruneWaitersOp(CaptureKey Key) : PoolOp;
     private sealed record SweepIdleOp() : PoolOp;
     private sealed record ShutdownOp(TaskCompletionSource<bool> Reply) : PoolOp;
 
@@ -137,6 +139,7 @@ public sealed class CaptureSessionPool : IDisposable
     private readonly TimeSpan _idleTimeout;
     private readonly Channel<PoolOp> _channel;
     private readonly Dictionary<CaptureKey, SessionEntry> _entries = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<CaptureKey, byte> _knownWarmKeys = new();
     private readonly Task _workerTask;
     private readonly Timer? _idleTimer;
 
@@ -173,6 +176,7 @@ public sealed class CaptureSessionPool : IDisposable
 
     public int ActiveSessionCount => Volatile.Read(ref _activeCount);
     private int _activeCount;
+    public bool HasActiveKey(CaptureKey key) => _knownWarmKeys.ContainsKey(key);
 
     public WgcCaptureMetrics GetMetrics() => new(
         Volatile.Read(ref _coldStarts),
@@ -191,7 +195,8 @@ public sealed class CaptureSessionPool : IDisposable
         int timeoutMs = 900,
         int maxFrameAgeMs = 250,
         int? expectedWidth = null,
-        int? expectedHeight = null)
+        int? expectedHeight = null,
+        int? coldStartTimeoutMs = null)
     {
         if (_disposed || key.Hwnd == IntPtr.Zero) return null;
 
@@ -205,11 +210,14 @@ public sealed class CaptureSessionPool : IDisposable
         };
         long minSeq = f == "after_action" ? (afterFrameSequence ?? 0) : 0;
 
+        bool isCold = !HasActiveKey(key);
+        int effectiveTimeoutMs = Math.Max(80, isCold ? Math.Max(timeoutMs, coldStartTimeoutMs ?? timeoutMs) : timeoutMs);
+
         var tcs = new TaskCompletionSource<PooledFrameSnapshot?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_channel.Writer.TryWrite(new GetFrameOp(key, f, minQpc, minSeq, maxFrameAgeMs, timeoutMs, expectedWidth, expectedHeight, tcs)))
+        if (!_channel.Writer.TryWrite(new GetFrameOp(key, f, minQpc, minSeq, maxFrameAgeMs, effectiveTimeoutMs, expectedWidth, expectedHeight, tcs)))
             return null;
 
-        using var cts = new CancellationTokenSource(Math.Max(80, timeoutMs));
+        using var cts = new CancellationTokenSource(effectiveTimeoutMs);
         try
         {
             var snap = tcs.Task.WaitAsync(cts.Token).GetAwaiter().GetResult();
@@ -218,6 +226,10 @@ public sealed class CaptureSessionPool : IDisposable
         }
         catch
         {
+            // CRITICAL (B01.timeout): Mark abandoned waiter completed & notify worker to prune it immediately
+            // so timed-out requests NEVER block future idle eviction!
+            tcs.TrySetResult(null);
+            _channel.Writer.TryWrite(new PruneWaitersOp(key));
             return null;
         }
     }
@@ -246,6 +258,14 @@ public sealed class CaptureSessionPool : IDisposable
 
                     case SourceClosedOp closed:
                         CloseEntry(closed.Entry);
+                        break;
+
+                    case PruneWaitersOp prune:
+                        if (_entries.TryGetValue(prune.Key, out var pe))
+                        {
+                            DateTime pruneNow = _utcNow();
+                            pe.Waiters.RemoveAll(w => w.Tcs.Task.IsCompleted || pruneNow >= w.DeadlineUtc);
+                        }
                         break;
 
                     case SweepIdleOp:
@@ -295,16 +315,25 @@ public sealed class CaptureSessionPool : IDisposable
         if (entry.State == CaptureSessionState.Idle)
             entry.State = CaptureSessionState.Active;
 
-        // Check if cached LatestFrame satisfies the freshness & dimension constraints
+        // Prune any timed-out / completed waiters first
+        entry.Waiters.RemoveAll(w => w.Tcs.Task.IsCompleted || now >= w.DeadlineUtc);
+
+        // Check if cached LatestFrame satisfies the freshness & exact dimension constraints (B02.small, B04.age)
         var cached = entry.LatestFrame;
         if (cached != null && entry.State == CaptureSessionState.Active)
         {
-            bool sizeOk = (!req.ExpectedWidth.HasValue || Math.Abs(cached.ContentWidth - req.ExpectedWidth.Value) <= 16)
-                          && (!req.ExpectedHeight.HasValue || Math.Abs(cached.ContentHeight - req.ExpectedHeight.Value) <= 16);
+            bool sizeOk = (!req.ExpectedWidth.HasValue || Math.Abs(cached.ContentWidth - req.ExpectedWidth.Value) <= 2)
+                          && (!req.ExpectedHeight.HasValue || Math.Abs(cached.ContentHeight - req.ExpectedHeight.Value) <= 2);
+
+            double wallAgeMs = Math.Max(0.0, (now - cached.CapturedUtc).TotalMilliseconds);
+            double qpcAgeMs = cached.CapturedQpcTicks > 0
+                ? Math.Max(0.0, (Stopwatch.GetTimestamp() - cached.CapturedQpcTicks) * 1000.0 / Stopwatch.Frequency)
+                : 0.0;
+            double effectiveAgeMs = Math.Max(wallAgeMs, qpcAgeMs);
 
             bool freshEnough = req.Freshness switch
             {
-                "latest" => (now - cached.CapturedUtc).TotalMilliseconds <= req.MaxFrameAgeMs,
+                "latest" => effectiveAgeMs <= req.MaxFrameAgeMs,
                 "fresh" => cached.CapturedQpcTicks >= req.MinQpcTicks && cached.FrameSequence > req.MinSequence,
                 "after_action" => cached.CapturedQpcTicks >= req.MinQpcTicks && cached.FrameSequence > req.MinSequence,
                 _ => false
@@ -331,6 +360,7 @@ public sealed class CaptureSessionPool : IDisposable
             MinGeneration = entry.Generation,
             RequiredWidth = req.ExpectedWidth,
             RequiredHeight = req.ExpectedHeight,
+            DeadlineUtc = now.AddMilliseconds(Math.Max(80, req.TimeoutMs)),
             Tcs = req.Reply
         });
     }
@@ -400,6 +430,7 @@ public sealed class CaptureSessionPool : IDisposable
         {
             producer.Start();
             _entries[key] = entry;
+            _knownWarmKeys[key] = 1;
             Volatile.Write(ref _activeCount, _entries.Count);
             return entry;
         }
@@ -490,8 +521,8 @@ public sealed class CaptureSessionPool : IDisposable
                 bool genOk = snap.Generation >= w.MinGeneration;
                 bool seqOk = snap.FrameSequence > w.MinSequence;
                 bool qpcOk = snap.CapturedQpcTicks >= w.MinQpcTicks;
-                bool dimOk = (!w.RequiredWidth.HasValue || Math.Abs(snap.ContentWidth - w.RequiredWidth.Value) <= 16)
-                             && (!w.RequiredHeight.HasValue || Math.Abs(snap.ContentHeight - w.RequiredHeight.Value) <= 16);
+                bool dimOk = (!w.RequiredWidth.HasValue || Math.Abs(snap.ContentWidth - w.RequiredWidth.Value) <= 2)
+                             && (!w.RequiredHeight.HasValue || Math.Abs(snap.ContentHeight - w.RequiredHeight.Value) <= 2);
 
                 if (genOk && seqOk && qpcOk && dimOk)
                 {
@@ -513,6 +544,17 @@ public sealed class CaptureSessionPool : IDisposable
         var toEvict = new List<SessionEntry>();
         foreach (var entry in _entries.Values)
         {
+            // Prune timed-out / completed waiters BEFORE checking idle eligibility (B01.timeout!)
+            for (int i = entry.Waiters.Count - 1; i >= 0; i--)
+            {
+                var w = entry.Waiters[i];
+                if (w.Tcs.Task.IsCompleted || now >= w.DeadlineUtc)
+                {
+                    w.Tcs.TrySetResult(null);
+                    entry.Waiters.RemoveAt(i);
+                }
+            }
+
             // Evict strictly based on LastConsumerAccessUtc (NOT last FrameArrived time!)
             if ((now - entry.LastConsumerAccessUtc) >= _idleTimeout && entry.Waiters.Count == 0)
             {
@@ -550,6 +592,7 @@ public sealed class CaptureSessionPool : IDisposable
         if (_entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry))
         {
             _entries.Remove(entry.Key);
+            _knownWarmKeys.TryRemove(entry.Key, out _);
             Volatile.Write(ref _activeCount, _entries.Count);
         }
 
@@ -698,15 +741,16 @@ public sealed class WgcCapture : IDisposable
             var key = new CaptureKey(hWnd, (int)pid, creationTicks);
             var winRect = Win32.GetAccurateWindowRect(hWnd);
 
-        var snap = _sessionPool.Capture(
-            key,
-            freshness: freshness,
-            afterQpcTicks: afterQpcTicks,
-            afterFrameSequence: afterFrameSequence,
-            timeoutMs: Math.Max(timeoutMs, 900),
-            maxFrameAgeMs: 250,
-            expectedWidth: winRect.Width > 0 ? winRect.Width : null,
-            expectedHeight: winRect.Height > 0 ? winRect.Height : null);
+            var snap = _sessionPool.Capture(
+                key,
+                freshness: freshness,
+                afterQpcTicks: afterQpcTicks,
+                afterFrameSequence: afterFrameSequence,
+                timeoutMs: timeoutMs,
+                maxFrameAgeMs: 250,
+                expectedWidth: winRect.Width > 0 ? winRect.Width : null,
+                expectedHeight: winRect.Height > 0 ? winRect.Height : null,
+                coldStartTimeoutMs: 900);
 
             if (snap == null) return null;
             return new CaptureFrame

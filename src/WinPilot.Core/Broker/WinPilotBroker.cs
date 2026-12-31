@@ -23,6 +23,7 @@ public sealed class WinPilotBroker : IDisposable
         public long ProcessCreationTicks { get; init; }
         public DateTime ConnectedUtc { get; init; }
         public DateTime LastHeartbeatUtc { get; set; }
+        public long LastHeartbeatMonoMs { get; set; }
         public string ActionText { get; set; } = string.Empty;
         public bool UserPaused { get; set; }
         public bool ModelPaused { get; set; }
@@ -44,6 +45,8 @@ public sealed class WinPilotBroker : IDisposable
         public DateTime AcquiredUtc { get; init; }
         public DateTime ExpiresUtc { get; set; }
         public DateTime HardDeadlineUtc { get; init; }
+        public long ExpiresMonoMs { get; set; }
+        public long HardDeadlineMonoMs { get; init; }
     }
 
     private readonly object _stateLock = new();
@@ -51,6 +54,11 @@ public sealed class WinPilotBroker : IDisposable
     private readonly Dictionary<string, AgentSessionRecord> _sessions = new(StringComparer.Ordinal);
     private readonly IInputOwnershipSource _ownership;
     private readonly Func<DateTime> _utcNow;
+    private readonly Func<long>? _explicitMonoMs;
+    private readonly Func<IntPtr, int, bool>? _isWindowAlive;
+    private readonly long _startTickMs = Environment.TickCount64;
+    private DateTime _lastObservedUtc;
+    private long _virtualUtcForwardMs;
     private readonly Timer? _watchdogTimer;
     private ActiveDesktopLease? _activeLease;
 
@@ -81,17 +89,41 @@ public sealed class WinPilotBroker : IDisposable
         IInputOwnershipSource? ownership = null,
         Func<DateTime>? utcNowProvider = null,
         bool enableWatchdog = true,
-        AuditLogger? auditLogger = null)
+        AuditLogger? auditLogger = null,
+        Func<long>? monotonicMsProvider = null,
+        Func<IntPtr, int, bool>? isWindowAlive = null)
     {
         InstanceId = Guid.NewGuid().ToString("N")[..12];
         _ownership = ownership ?? new InputOwnershipMonitor(startHooks: false);
         _utcNow = utcNowProvider ?? (() => DateTime.UtcNow);
+        _explicitMonoMs = monotonicMsProvider;
+        _isWindowAlive = isWindowAlive;
+        _lastObservedUtc = _utcNow();
         Audit = auditLogger ?? new AuditLogger();
 
         if (enableWatchdog)
         {
             _watchdogTimer = new Timer(_ => SweepExpired(), null, 500, 500);
         }
+    }
+
+    /// <summary>
+    /// Monotonic clock immune to UTC wall-clock rollbacks (C02.rollback), while still advancing
+    /// cleanly in deterministic unit tests that fast-forward an injected utcNowProvider forward.
+    /// </summary>
+    private long GetMonotonicMsLocked(DateTime currentUtc)
+    {
+        if (_explicitMonoMs != null)
+            return _explicitMonoMs();
+
+        long realElapsed = Math.Max(0, Environment.TickCount64 - _startTickMs);
+        double utcDelta = (currentUtc - _lastObservedUtc).TotalMilliseconds;
+        if (utcDelta > 0)
+        {
+            _virtualUtcForwardMs += (long)utcDelta;
+        }
+        _lastObservedUtc = currentUtc;
+        return Math.Max(realElapsed, _virtualUtcForwardMs);
     }
 
     public string InstanceId { get; }
@@ -278,7 +310,9 @@ public sealed class WinPilotBroker : IDisposable
 
             if (!string.IsNullOrWhiteSpace(sessionId) && _sessions.TryGetValue(sessionId, out var rec))
             {
-                rec.LastHeartbeatUtc = _utcNow();
+                DateTime now = _utcNow();
+                rec.LastHeartbeatUtc = now;
+                rec.LastHeartbeatMonoMs = GetMonotonicMsLocked(now);
                 if (!string.IsNullOrWhiteSpace(agentName)) rec.AgentName = agentName.Trim();
                 rec.CursorTheme = CursorThemeResolver.Resolve(rec.AgentName, cursorTheme ?? rec.CursorTheme);
                 if (!string.IsNullOrWhiteSpace(actionText)) rec.ActionText = actionText;
@@ -320,6 +354,7 @@ public sealed class WinPilotBroker : IDisposable
 
         lock (_stateLock)
         {
+            rec.LastHeartbeatMonoMs = GetMonotonicMsLocked(now);
             _sessions[sessionId] = rec;
             _lastActiveAgentName = cleanName;
             _lastActiveCursorTheme = theme;
@@ -349,14 +384,17 @@ public sealed class WinPilotBroker : IDisposable
 
         lock (_stateLock)
         {
-            SweepExpiredLocked(_utcNow());
+            DateTime now = _utcNow();
+            long nowMono = GetMonotonicMsLocked(now);
+            SweepExpiredLocked(now, nowMono);
             if (!_sessions.TryGetValue(sessionId, out var rec))
             {
                 return Reject("session_expired", $"Session '{sessionId}' is no longer registered.");
             }
-            rec.LastHeartbeatUtc = _utcNow();
+            rec.LastHeartbeatUtc = now;
+            rec.LastHeartbeatMonoMs = nowMono;
             if (!string.IsNullOrWhiteSpace(actionText)) rec.ActionText = actionText;
-            // NOTE: Heartbeat ONLY refreshes Session TTL; it NEVER extends DesktopLease HardDeadlineUtc!
+            // NOTE: Heartbeat ONLY refreshes Session TTL; it NEVER extends DesktopLease HardDeadlineMonoMs!
         }
 
         return new BrokerResponse
@@ -423,7 +461,8 @@ public sealed class WinPilotBroker : IDisposable
         lock (_stateLock)
         {
             DateTime now = _utcNow();
-            SweepExpiredLocked(now);
+            long nowMono = GetMonotonicMsLocked(now);
+            SweepExpiredLocked(now, nowMono);
 
             if (EffectiveStoppedLocked())
                 return Reject("stopped_by_user", "User emergency stop is active.");
@@ -463,6 +502,7 @@ public sealed class WinPilotBroker : IDisposable
             long userEpoch = _ownership.UserInputEpoch;
             string leaseId = $"lease_{InstanceId}_{Interlocked.Increment(ref _leaseSeq):D5}";
             var deadline = now.AddMilliseconds(ttlMs);
+            long deadlineMono = nowMono + ttlMs;
 
             _activeLease = new ActiveDesktopLease
             {
@@ -476,10 +516,13 @@ public sealed class WinPilotBroker : IDisposable
                 TargetProcess = targetProcess,
                 AcquiredUtc = now,
                 ExpiresUtc = deadline,
-                HardDeadlineUtc = deadline
+                HardDeadlineUtc = deadline,
+                ExpiresMonoMs = deadlineMono,
+                HardDeadlineMonoMs = deadlineMono
             };
 
             session.LastHeartbeatUtc = now;
+            session.LastHeartbeatMonoMs = nowMono;
             _lastActiveAgentName = session.AgentName;
             _lastActiveCursorTheme = session.CursorTheme;
             _stateEpoch++;
@@ -549,7 +592,8 @@ public sealed class WinPilotBroker : IDisposable
         lock (_stateLock)
         {
             DateTime now = _utcNow();
-            SweepExpiredLocked(now);
+            long nowMono = GetMonotonicMsLocked(now);
+            SweepExpiredLocked(now, nowMono);
 
             if (EffectiveStoppedLocked())
                 return (false, "stopped_by_user", "User emergency stop is active.");
@@ -572,14 +616,26 @@ public sealed class WinPilotBroker : IDisposable
                 return (false, "lease_revoked", $"Lease epoch mismatch (expected {_activeLease.LeaseEpoch}, token {token.LeaseEpoch}).");
             }
 
-            if (now >= _activeLease.ExpiresUtc || now >= _activeLease.HardDeadlineUtc)
+            // Enforce monotonic hard deadline (immune to UTC wall-clock rollbacks: C02.rollback!)
+            if (nowMono >= _activeLease.ExpiresMonoMs || nowMono >= _activeLease.HardDeadlineMonoMs)
             {
                 RevokeActiveLeaseLocked("lease_expired");
-                return (false, "lease_expired", "Desktop exclusive lease exceeded its TTL hard cap.");
+                return (false, "lease_expired", "Desktop exclusive lease exceeded its monotonic TTL hard cap.");
             }
 
-            if (token.TargetHwnd != IntPtr.Zero && _activeLease.TargetHwnd != IntPtr.Zero && token.TargetHwnd != _activeLease.TargetHwnd)
+            // Strict P0-3 TargetBinding validation: verify BOTH HWND AND PID match leased target!
+            if (_activeLease.TargetHwnd != IntPtr.Zero && token.TargetHwnd != _activeLease.TargetHwnd)
                 return (false, "target_conflict", "Action target HWND does not match leased TargetBinding.");
+
+            if (_activeLease.TargetPid > 0 && token.TargetPid != _activeLease.TargetPid)
+                return (false, "target_conflict", $"Action target PID ({token.TargetPid}) does not match leased PID ({_activeLease.TargetPid}).");
+
+            if (_isWindowAlive != null && _activeLease.TargetHwnd != IntPtr.Zero && _activeLease.TargetPid > 0 &&
+                !_isWindowAlive(_activeLease.TargetHwnd, _activeLease.TargetPid))
+            {
+                RevokeActiveLeaseLocked("window_closed");
+                return (false, "window_closed", "Leased target window closed or its HWND was recycled to a different process.");
+            }
 
             if (token.AbortOnUserInput && _ownership.HasUserIntervenedSince(token.CapturedUserInputEpoch))
             {
@@ -592,13 +648,30 @@ public sealed class WinPilotBroker : IDisposable
     }
 
     /// <summary>
-    /// Serialized authoritative execution gate inside the Broker.
-    /// Guarantees only ONE foreground action executes at any moment, re-checking the token right inside _execLock!
+    /// Creates a live revocable authority check delegate bound to a specific ExecutionAuthorityToken
+    /// so every sub-step checkpoint (move->down, between Unicode chunks, before focus/cursor restore)
+    /// instantaneously honors Emergency Stop, per-agent pause, disconnect, TTL expiry, and user takeover (P0-1).
+    /// </summary>
+    public Func<string?> CreateRevocableAbortCheck(ExecutionAuthorityToken token)
+        => () =>
+        {
+            var (valid, code, _) = ValidateExecutionToken(token);
+            return valid ? null : (code ?? "lease_revoked");
+        };
+
+    /// <summary>
+    /// Serialized authoritative execution gate inside the Broker (with revocable mid-action check passed to executor).
     /// </summary>
     public ActionResult ExecuteForegroundAuthoritative(
         ExecutionAuthorityToken token,
         string actionName,
         Func<ActionResult> executor)
+        => ExecuteForegroundAuthoritative(token, actionName, _ => executor());
+
+    public ActionResult ExecuteForegroundAuthoritative(
+        ExecutionAuthorityToken token,
+        string actionName,
+        Func<Func<string?>, ActionResult> executor)
     {
         var sw = Stopwatch.StartNew();
         lock (_execLock)
@@ -623,7 +696,8 @@ public sealed class WinPilotBroker : IDisposable
                 return denied;
             }
 
-            var result = executor();
+            var abortCheck = CreateRevocableAbortCheck(token);
+            var result = executor(abortCheck);
             RecordAudit(token, actionName, result);
             return result;
         }
@@ -634,7 +708,8 @@ public sealed class WinPilotBroker : IDisposable
         bool changed;
         lock (_stateLock)
         {
-            changed = SweepExpiredLocked(_utcNow());
+            DateTime now = _utcNow();
+            changed = SweepExpiredLocked(now, GetMonotonicMsLocked(now));
         }
         if (changed) NotifyStateChanged();
     }
@@ -643,7 +718,8 @@ public sealed class WinPilotBroker : IDisposable
     {
         lock (_stateLock)
         {
-            SweepExpiredLocked(_utcNow());
+            DateTime now = _utcNow();
+            SweepExpiredLocked(now, GetMonotonicMsLocked(now));
             return BuildStatusSnapshotLocked(visible, language, languageSource, errorCode, message);
         }
     }
@@ -712,11 +788,11 @@ public sealed class WinPilotBroker : IDisposable
         };
     }
 
-    private bool SweepExpiredLocked(DateTime now)
+    private bool SweepExpiredLocked(DateTime now, long nowMono)
     {
         bool changed = false;
 
-        if (_activeLease != null && (now >= _activeLease.ExpiresUtc || now >= _activeLease.HardDeadlineUtc))
+        if (_activeLease != null && (nowMono >= _activeLease.ExpiresMonoMs || nowMono >= _activeLease.HardDeadlineMonoMs))
         {
             RevokeActiveLeaseLocked("lease_expired");
             changed = true;
@@ -725,7 +801,7 @@ public sealed class WinPilotBroker : IDisposable
         List<AgentSessionRecord>? dead = null;
         foreach (var s in _sessions.Values)
         {
-            if ((now - s.LastHeartbeatUtc).TotalMilliseconds > BrokerIpcConstants.DefaultSessionTtlMs)
+            if ((nowMono - s.LastHeartbeatMonoMs) > BrokerIpcConstants.DefaultSessionTtlMs)
             {
                 dead ??= new List<AgentSessionRecord>();
                 dead.Add(s);

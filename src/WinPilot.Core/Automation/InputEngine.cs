@@ -197,9 +197,10 @@ public sealed class InputEngine : IInputBackend
         bool abortOnUser = fgCtx?.AbortOnUserInput ?? true;
         bool restoreCursor = (fgCtx?.RestoreCursor ?? true) && !forceFg;
         long? baselineEpoch = ResolveBaselineEpoch(fgCtx?.BaselineUserInputEpoch, abortOnUser);
+        var abortCheck = fgCtx?.MidActionAbortCheck;
 
-        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
-            return UserInterruptedResult("click", targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
+        if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: false) is string preAbort)
+            return AbortedActionResult("click", preAbort, targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
 
         Win32.GetCursorPos(out var savedCursor);
         if (!EnsureForegroundFocus(targetHwnd, fgCtx?.SkipFocusIfAlreadyTarget ?? false, out string? focusCause))
@@ -219,19 +220,21 @@ public sealed class InputEngine : IInputBackend
             };
         }
 
-        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
-            return UserInterruptedResult("click", targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
+        if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: true) is string postFocusAbort)
+            return AbortedActionResult("click", postFocusAbort, targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
 
         bool cursorRestored = false;
-        bool interrupted = false;
+        bool aborted = false;
         try
         {
-            var res = SendHardwareMouseClickChecked(targetHwnd, screenX, screenY, btn, baselineEpoch, abortOnUser);
+            var res = SendHardwareMouseClickChecked(targetHwnd, screenX, screenY, btn, baselineEpoch, abortOnUser, abortCheck);
             if (!res.ok)
             {
-                interrupted = res.errorCode == "user_interrupted";
-                if (interrupted)
-                    return UserInterruptedResult("click", targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
+                if (IsRevocationOrInterruptCode(res.errorCode))
+                {
+                    aborted = true;
+                    return AbortedActionResult("click", res.errorCode!, targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
+                }
 
                 return new ActionResult
                 {
@@ -251,7 +254,7 @@ public sealed class InputEngine : IInputBackend
         }
         finally
         {
-            if (restoreCursor && !interrupted && !CheckUserInterrupted(baselineEpoch, abortOnUser))
+            if (restoreCursor && !aborted && GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: false) == null)
             {
                 cursorRestored = RestoreCursorTagged(savedCursor.X, savedCursor.Y, targetHwnd);
             }
@@ -468,13 +471,15 @@ public sealed class InputEngine : IInputBackend
             };
         }
 
-        // Tier 2: Foreground Unicode-safe typing with input ownership checks (A05) + safe Shift+Enter newlines (A03)
+        // Tier 2: Foreground Unicode-safe typing with revocable authority checks (P0-1) + safe Shift+Enter newlines (A03)
         var fgCtx = new ForegroundExecutionContext(
             BaselineUserInputEpoch: typeOptions?.BaselineUserInputEpoch,
             AbortOnUserInput: abortOnUser,
             RestoreCursor: typeOptions?.RestoreCursor ?? !forceFg,
-            BrokerToken: typeOptions?.BrokerToken);
+            BrokerToken: typeOptions?.BrokerToken,
+            MidActionAbortCheck: typeOptions?.MidActionAbortCheck);
 
+        int brokerTypeTimeout = Math.Clamp(10000 + text.Length * 18, 10000, 45000);
         if (!_isBrokerExecutor && TryDispatchForegroundViaBroker(
             targetHwnd,
             "type",
@@ -490,7 +495,8 @@ public sealed class InputEngine : IInputBackend
                 req.AllowSubmit = allowSubmit;
                 req.Mode = effectiveMode;
             },
-            out var brokerTypeRes))
+            out var brokerTypeRes,
+            timeoutMs: brokerTypeTimeout))
         {
             return brokerTypeRes;
         }
@@ -516,9 +522,10 @@ public sealed class InputEngine : IInputBackend
         bool abortOnUser = fgCtx?.AbortOnUserInput ?? true;
         bool restoreCursor = (fgCtx?.RestoreCursor ?? true) && !forceFg;
         long? baselineEpoch = ResolveBaselineEpoch(fgCtx?.BaselineUserInputEpoch, abortOnUser);
+        var abortCheck = fgCtx?.MidActionAbortCheck;
 
-        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
-            return UserInterruptedResult("type", targetHwnd, null, null, sw.ElapsedMilliseconds);
+        if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: false) is string preAbort)
+            return AbortedActionResult("type", preAbort, targetHwnd, null, null, sw.ElapsedMilliseconds);
 
         Win32.GetCursorPos(out var savedCursor);
         if (!EnsureForegroundFocus(targetHwnd, fgCtx?.SkipFocusIfAlreadyTarget ?? false, out string? focusCause))
@@ -536,36 +543,43 @@ public sealed class InputEngine : IInputBackend
             };
         }
 
-        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
-            return UserInterruptedResult("type", targetHwnd, null, null, sw.ElapsedMilliseconds);
+        if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: true) is string postFocusAbort)
+            return AbortedActionResult("type", postFocusAbort, targetHwnd, null, null, sw.ElapsedMilliseconds);
 
-        bool interrupted = false;
+        bool aborted = false;
         bool cursorRestored = false;
         try
         {
             if (targetRect.HasValue && !targetRect.Value.IsEmpty)
             {
-                var clickRes = SendHardwareMouseClickChecked(targetHwnd, targetRect.Value.CenterX, targetRect.Value.CenterY, "left", baselineEpoch, abortOnUser);
+                var clickRes = SendHardwareMouseClickChecked(targetHwnd, targetRect.Value.CenterX, targetRect.Value.CenterY, "left", baselineEpoch, abortOnUser, abortCheck);
                 if (!clickRes.ok)
                 {
-                    interrupted = clickRes.errorCode == "user_interrupted";
-                    return interrupted
-                        ? UserInterruptedResult("type", targetHwnd, targetRect.Value.CenterX, targetRect.Value.CenterY, sw.ElapsedMilliseconds)
-                        : FailInput("type", targetHwnd, clickRes.errorCode!, clickRes.suspectedCause, clickRes.message!, sw.ElapsedMilliseconds);
+                    if (IsRevocationOrInterruptCode(clickRes.errorCode))
+                    {
+                        aborted = true;
+                        return AbortedActionResult("type", clickRes.errorCode!, targetHwnd, targetRect.Value.CenterX, targetRect.Value.CenterY, sw.ElapsedMilliseconds);
+                    }
+                    return FailInput("type", targetHwnd, clickRes.errorCode!, clickRes.suspectedCause, clickRes.message!, sw.ElapsedMilliseconds);
                 }
                 Thread.Sleep(30);
             }
 
             if (clearFirst)
             {
-                if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+                if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: true) is string caAbort)
                 {
-                    interrupted = true;
-                    return UserInterruptedResult("type", targetHwnd, null, null, sw.ElapsedMilliseconds);
+                    aborted = true;
+                    return AbortedActionResult("type", caAbort, targetHwnd, null, null, sw.ElapsedMilliseconds);
                 }
                 var selAll = SendHardwareHotkeyChecked(targetHwnd, "ctrl+a");
                 if (!selAll.ok) return FailInput("type", targetHwnd, selAll.errorCode!, selAll.suspectedCause, selAll.message!, sw.ElapsedMilliseconds);
                 Thread.Sleep(20);
+                if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: true) is string bsAbort)
+                {
+                    aborted = true;
+                    return AbortedActionResult("type", bsAbort, targetHwnd, null, null, sw.ElapsedMilliseconds);
+                }
                 var bs = SendHardwareHotkeyChecked(targetHwnd, "backspace");
                 if (!bs.ok) return FailInput("type", targetHwnd, bs.errorCode!, bs.suspectedCause, bs.message!, sw.ElapsedMilliseconds);
                 Thread.Sleep(20);
@@ -576,37 +590,39 @@ public sealed class InputEngine : IInputBackend
             InputSendOutcome typeOutcome;
             if (preferClipboard)
             {
-                if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+                if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: true) is string clipAbort)
                 {
-                    interrupted = true;
-                    return UserInterruptedResult("type", targetHwnd, null, null, sw.ElapsedMilliseconds);
+                    aborted = true;
+                    return AbortedActionResult("type", clipAbort, targetHwnd, null, null, sw.ElapsedMilliseconds);
                 }
-                typeOutcome = PasteTextPreservingClipboard(targetHwnd, text);
+                typeOutcome = PasteTextPreservingClipboard(targetHwnd, text, () => GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: true));
                 if (!typeOutcome.ok && typeOutcome.errorCode == "clipboard_write_failed")
                 {
-                    typeOutcome = SendUnicodeStringChunked(targetHwnd, text, useShiftEnterForNewlines, baselineEpoch, abortOnUser);
+                    typeOutcome = SendUnicodeStringChunked(targetHwnd, text, useShiftEnterForNewlines, baselineEpoch, abortOnUser, abortCheck);
                 }
             }
             else
             {
-                typeOutcome = SendUnicodeStringChunked(targetHwnd, text, useShiftEnterForNewlines, baselineEpoch, abortOnUser);
+                typeOutcome = SendUnicodeStringChunked(targetHwnd, text, useShiftEnterForNewlines, baselineEpoch, abortOnUser, abortCheck);
             }
 
             if (!typeOutcome.ok)
             {
-                interrupted = typeOutcome.errorCode == "user_interrupted";
-                return interrupted
-                    ? UserInterruptedResult("type", targetHwnd, null, null, sw.ElapsedMilliseconds)
-                    : FailInput("type", targetHwnd, typeOutcome.errorCode!, typeOutcome.suspectedCause, typeOutcome.message!, sw.ElapsedMilliseconds);
+                if (IsRevocationOrInterruptCode(typeOutcome.errorCode))
+                {
+                    aborted = true;
+                    return AbortedActionResult("type", typeOutcome.errorCode!, targetHwnd, null, null, sw.ElapsedMilliseconds);
+                }
+                return FailInput("type", targetHwnd, typeOutcome.errorCode!, typeOutcome.suspectedCause, typeOutcome.message!, sw.ElapsedMilliseconds);
             }
 
             if (pressEnter)
             {
                 Thread.Sleep(25);
-                if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+                if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: true) is string entAbort)
                 {
-                    interrupted = true;
-                    return UserInterruptedResult("type", targetHwnd, null, null, sw.ElapsedMilliseconds);
+                    aborted = true;
+                    return AbortedActionResult("type", entAbort, targetHwnd, null, null, sw.ElapsedMilliseconds);
                 }
                 var enterRes = SendHardwareHotkeyChecked(targetHwnd, "enter");
                 if (!enterRes.ok)
@@ -626,7 +642,7 @@ public sealed class InputEngine : IInputBackend
         }
         finally
         {
-            if (restoreCursor && !interrupted && !CheckUserInterrupted(baselineEpoch, abortOnUser))
+            if (restoreCursor && !aborted && GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: false) == null)
             {
                 cursorRestored = RestoreCursorTagged(savedCursor.X, savedCursor.Y, targetHwnd);
             }
@@ -712,8 +728,9 @@ public sealed class InputEngine : IInputBackend
 
         bool abortOnUser = fgCtx?.AbortOnUserInput ?? true;
         long? baselineEpoch = ResolveBaselineEpoch(fgCtx?.BaselineUserInputEpoch, abortOnUser);
-        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
-            return UserInterruptedResult("hotkey", targetHwnd, null, null, sw.ElapsedMilliseconds);
+        var abortCheck = fgCtx?.MidActionAbortCheck;
+        if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: false) is string hkPre)
+            return AbortedActionResult("hotkey", hkPre, targetHwnd, null, null, sw.ElapsedMilliseconds);
 
         if (!EnsureForegroundFocus(targetHwnd, fgCtx?.SkipFocusIfAlreadyTarget ?? false, out string? focusCause))
         {
@@ -730,8 +747,8 @@ public sealed class InputEngine : IInputBackend
             };
         }
 
-        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
-            return UserInterruptedResult("hotkey", targetHwnd, null, null, sw.ElapsedMilliseconds);
+        if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: true) is string hkPost)
+            return AbortedActionResult("hotkey", hkPost, targetHwnd, null, null, sw.ElapsedMilliseconds);
 
         var outcome = SendHardwareHotkeyChecked(targetHwnd, normalized);
         if (!outcome.ok)
@@ -841,16 +858,17 @@ public sealed class InputEngine : IInputBackend
             return brokerScrollRes;
         }
 
-        // Tier 2: Atomic save-and-restore hardware scroll with ownership check
+        // Tier 2: Atomic save-and-restore hardware scroll with revocable authority check
         bool abortOnUser = fgCtx?.AbortOnUserInput ?? true;
         bool restoreCursor = fgCtx?.RestoreCursor ?? true;
         long? baselineEpoch = ResolveBaselineEpoch(fgCtx?.BaselineUserInputEpoch, abortOnUser);
-        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
-            return UserInterruptedResult("scroll", targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
+        var abortCheck = fgCtx?.MidActionAbortCheck;
+        if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: false) is string scPre)
+            return AbortedActionResult("scroll", scPre, targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
 
         Win32.GetCursorPos(out var saved);
         bool cursorRestored = false;
-        bool interrupted = false;
+        bool aborted = false;
         try
         {
             var (dx, dy) = DpiHelper.ToSendInputVirtualCoords(screenX, screenY);
@@ -860,10 +878,10 @@ public sealed class InputEngine : IInputBackend
             var moveOutcome = SendInputsChecked([MakeMouseInput(dx, dy, Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK)], targetHwnd, null);
             if (!moveOutcome.ok) return FailInput("scroll", targetHwnd, moveOutcome.errorCode!, moveOutcome.suspectedCause, moveOutcome.message!, sw.ElapsedMilliseconds);
 
-            if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+            if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: false) is string scMid)
             {
-                interrupted = true;
-                return UserInterruptedResult("scroll", targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
+                aborted = true;
+                return AbortedActionResult("scroll", scMid, targetHwnd, screenX, screenY, sw.ElapsedMilliseconds);
             }
 
             var wheelOutcome = SendInputsChecked([MakeMouseInput(0, 0, isHoriz ? Win32.MOUSEEVENTF_HWHEEL : Win32.MOUSEEVENTF_WHEEL, unchecked((uint)wheelDelta))], targetHwnd, null);
@@ -872,7 +890,7 @@ public sealed class InputEngine : IInputBackend
         }
         finally
         {
-            if (restoreCursor && !interrupted && !CheckUserInterrupted(baselineEpoch, abortOnUser))
+            if (restoreCursor && !aborted && GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: false) == null)
             {
                 cursorRestored = RestoreCursorTagged(saved.X, saved.Y, targetHwnd);
             }
@@ -940,8 +958,9 @@ public sealed class InputEngine : IInputBackend
         bool abortOnUser = fgCtx?.AbortOnUserInput ?? true;
         bool restoreCursor = fgCtx?.RestoreCursor ?? true;
         long? baselineEpoch = ResolveBaselineEpoch(fgCtx?.BaselineUserInputEpoch, abortOnUser);
-        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
-            return UserInterruptedResult("drag", targetHwnd, fromX, fromY, sw.ElapsedMilliseconds);
+        var abortCheck = fgCtx?.MidActionAbortCheck;
+        if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: false) is string dgPre)
+            return AbortedActionResult("drag", dgPre, targetHwnd, fromX, fromY, sw.ElapsedMilliseconds);
 
         Win32.GetCursorPos(out var saved);
         if (!EnsureForegroundFocus(targetHwnd, fgCtx?.SkipFocusIfAlreadyTarget ?? false, out string? focusCause))
@@ -960,7 +979,7 @@ public sealed class InputEngine : IInputBackend
         }
 
         bool leftDownSent = false;
-        bool interrupted = false;
+        bool aborted = false;
         bool cursorRestored = false;
         try
         {
@@ -969,10 +988,10 @@ public sealed class InputEngine : IInputBackend
             if (!moveStart.ok) return FailInput("drag", targetHwnd, moveStart.errorCode!, moveStart.suspectedCause, moveStart.message!, sw.ElapsedMilliseconds);
             Thread.Sleep(15);
 
-            if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+            if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: true) is string dgMid)
             {
-                interrupted = true;
-                return UserInterruptedResult("drag", targetHwnd, fromX, fromY, sw.ElapsedMilliseconds);
+                aborted = true;
+                return AbortedActionResult("drag", dgMid, targetHwnd, fromX, fromY, sw.ElapsedMilliseconds);
             }
 
             var down = SendInputsChecked([MakeMouseInput(fx, fy, Win32.MOUSEEVENTF_LEFTDOWN | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK)], targetHwnd, null);
@@ -982,10 +1001,10 @@ public sealed class InputEngine : IInputBackend
             const int steps = 12;
             for (int i = 1; i <= steps; i++)
             {
-                if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+                if (GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: true) is string dgStep)
                 {
-                    interrupted = true;
-                    return UserInterruptedResult("drag", targetHwnd, fromX, fromY, sw.ElapsedMilliseconds);
+                    aborted = true;
+                    return AbortedActionResult("drag", dgStep, targetHwnd, fromX, fromY, sw.ElapsedMilliseconds);
                 }
                 double t = (double)i / steps;
                 int ix = (int)Math.Round(fromX + (toX - fromX) * t);
@@ -1008,11 +1027,10 @@ public sealed class InputEngine : IInputBackend
         {
             if (leftDownSent)
             {
-                // Always release mouse button so left-button never sticks on abort!
                 var rel = new[] { MakeMouseInput(0, 0, Win32.MOUSEEVENTF_LEFTUP) };
                 Win32.SendInput(1, rel, Marshal.SizeOf<Win32.INPUT>());
             }
-            if (restoreCursor && !interrupted && !CheckUserInterrupted(baselineEpoch, abortOnUser))
+            if (restoreCursor && !aborted && GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: false) == null)
             {
                 cursorRestored = RestoreCursorTagged(saved.X, saved.Y, targetHwnd);
             }
@@ -1061,8 +1079,9 @@ public sealed class InputEngine : IInputBackend
     }
 
     /// <summary>
-    /// Deterministic testable click pipeline (A04): checks UserInputEpoch between move and down,
-    /// and between double-click iterations, aborting immediately if user takes over.
+    /// Deterministic testable click pipeline (A04 / P0-1 / P0-3):
+    /// checks revocable authority, user takeover, AND foreground ownership between move and down,
+    /// and between double-click pulses, aborting immediately on any revocation.
     /// </summary>
     public static InputSendOutcome RunCheckedClickPipeline(
         int clicks,
@@ -1070,9 +1089,22 @@ public sealed class InputEngine : IInputBackend
         Func<InputSendOutcome> sendMove,
         Func<InputSendOutcome> sendClickPair,
         Action<int> sleep)
+        => RunCheckedClickPipeline(
+            clicks,
+            () => isUserInterrupted() ? "user_interrupted" : null,
+            sendMove,
+            sendClickPair,
+            sleep);
+
+    public static InputSendOutcome RunCheckedClickPipeline(
+        int clicks,
+        Func<string?> getAbortCode,
+        Func<InputSendOutcome> sendMove,
+        Func<InputSendOutcome> sendClickPair,
+        Action<int> sleep)
     {
-        if (isUserInterrupted())
-            return new InputSendOutcome(false, "user_interrupted", null, "User input detected before mouse move.");
+        if (getAbortCode() is string preCode)
+            return new InputSendOutcome(false, preCode, null, $"Click aborted before move ({preCode}).");
 
         var moveRes = sendMove();
         if (!moveRes.ok) return moveRes;
@@ -1080,8 +1112,8 @@ public sealed class InputEngine : IInputBackend
 
         for (int i = 0; i < clicks; i++)
         {
-            if (isUserInterrupted())
-                return new InputSendOutcome(false, "user_interrupted", null, "User input detected after mouse move; click aborted.");
+            if (getAbortCode() is string midCode)
+                return new InputSendOutcome(false, midCode, null, $"Click aborted after mouse move ({midCode}).");
 
             var clickRes = sendClickPair();
             if (!clickRes.ok) return clickRes;
@@ -1089,17 +1121,17 @@ public sealed class InputEngine : IInputBackend
             if (i + 1 < clicks)
             {
                 sleep(40);
-                if (isUserInterrupted())
-                    return new InputSendOutcome(false, "user_interrupted", null, "User input detected between double-click pulses.");
+                if (getAbortCode() is string dblCode)
+                    return new InputSendOutcome(false, dblCode, null, $"Double-click aborted between pulses ({dblCode}).");
             }
         }
         return new InputSendOutcome(true);
     }
 
     /// <summary>
-    /// Deterministic testable Unicode chunking pipeline (A03 + A05):
+    /// Deterministic testable Unicode chunking pipeline (A03 / A05 / P0-1):
     /// - Encodes '\n' as Shift+Enter when useShiftEnterForNewlines=true (never accidental submit!)
-    /// - Checks UserInputEpoch before EVERY chunk and aborts cleanly if user intervenes.
+    /// - Checks revocable authority & user takeover before EVERY chunk and aborts cleanly.
     /// </summary>
     public static InputSendOutcome RunCheckedUnicodePipeline(
         string text,
@@ -1107,6 +1139,23 @@ public sealed class InputEngine : IInputBackend
         int chunkChars,
         IntPtr inputTag,
         Func<bool> isUserInterrupted,
+        Func<Win32.INPUT[], InputSendOutcome> sendChunk,
+        Action<int> sleep)
+        => RunCheckedUnicodePipeline(
+            text,
+            useShiftEnterForNewlines,
+            chunkChars,
+            inputTag,
+            () => isUserInterrupted() ? "user_interrupted" : null,
+            sendChunk,
+            sleep);
+
+    public static InputSendOutcome RunCheckedUnicodePipeline(
+        string text,
+        bool useShiftEnterForNewlines,
+        int chunkChars,
+        IntPtr inputTag,
+        Func<string?> getAbortCode,
         Func<Win32.INPUT[], InputSendOutcome> sendChunk,
         Action<int> sleep)
     {
@@ -1157,8 +1206,8 @@ public sealed class InputEngine : IInputBackend
             charsInChunk++;
             if (charsInChunk >= limit)
             {
-                if (isUserInterrupted())
-                    return new InputSendOutcome(false, "user_interrupted", null, "User input detected before Unicode chunk; typing aborted.");
+                if (getAbortCode() is string chunkAbort)
+                    return new InputSendOutcome(false, chunkAbort, null, $"Unicode typing aborted before chunk ({chunkAbort}).");
 
                 var res = sendChunk(batch.ToArray());
                 if (!res.ok) return res;
@@ -1170,8 +1219,8 @@ public sealed class InputEngine : IInputBackend
 
         if (batch.Count > 0)
         {
-            if (isUserInterrupted())
-                return new InputSendOutcome(false, "user_interrupted", null, "User input detected before final Unicode chunk; typing aborted.");
+            if (getAbortCode() is string finalAbort)
+                return new InputSendOutcome(false, finalAbort, null, $"Unicode typing aborted before final chunk ({finalAbort}).");
 
             return sendChunk(batch.ToArray());
         }
@@ -1190,6 +1239,43 @@ public sealed class InputEngine : IInputBackend
         if (!abortOnUser || _ownership == null || !baselineEpoch.HasValue) return false;
         return !_ownership.IsHealthy || _ownership.HasUserIntervenedSince(baselineEpoch.Value);
     }
+
+    /// <summary>
+    /// Unified mid-action revocation & focus guard (P0-1 + P0-3 + A06.gap):
+    /// checks Broker revocable authority (Emergency Stop, agent pause, disconnect, TTL expiry),
+    /// external user input epoch, AND live foreground window ownership before every sub-step.
+    /// </summary>
+    public string? GetMidActionAbortCode(
+        long? baselineEpoch,
+        bool abortOnUser,
+        Func<string?>? midActionAbortCheck,
+        IntPtr targetHwnd,
+        bool checkForeground)
+    {
+        if (midActionAbortCheck != null)
+        {
+            string? brokerErr = midActionAbortCheck();
+            if (!string.IsNullOrEmpty(brokerErr)) return brokerErr;
+        }
+
+        if (CheckUserInterrupted(baselineEpoch, abortOnUser))
+            return "user_interrupted";
+
+        if (checkForeground && targetHwnd != IntPtr.Zero)
+        {
+            var fgInfo = _windows.GetForegroundWindowInfo();
+            IntPtr fgHwnd = fgInfo?.Hwnd ?? Win32.GetForegroundWindow();
+            if (fgHwnd != IntPtr.Zero && !WindowOwnership.IsApprovedForegroundTarget(targetHwnd, fgHwnd))
+                return "focus_lost";
+        }
+
+        return null;
+    }
+
+    private static bool IsRevocationOrInterruptCode(string? code) => code is
+        "user_interrupted" or "stopped_by_user" or "paused_by_user" or "lease_revoked" or
+        "lease_expired" or "session_expired" or "broker_restarted" or "target_conflict" or
+        "window_closed" or "focus_lost" or "background_only_locked" or "input_monitor_unhealthy";
 
     private bool RestoreCursorTagged(int screenX, int screenY, IntPtr targetHwnd)
     {
@@ -1405,7 +1491,8 @@ public sealed class InputEngine : IInputBackend
         int screenY,
         string button,
         long? baselineEpoch,
-        bool abortOnUser)
+        bool abortOnUser,
+        Func<string?>? abortCheck)
     {
         var (dx, dy) = DpiHelper.ToSendInputVirtualCoords(screenX, screenY);
         const uint moveAbs = Win32.MOUSEEVENTF_MOVE | Win32.MOUSEEVENTF_ABSOLUTE | Win32.MOUSEEVENTF_VIRTUALDESK;
@@ -1430,7 +1517,7 @@ public sealed class InputEngine : IInputBackend
         int clicks = button == "double" ? 2 : 1;
         return RunCheckedClickPipeline(
             clicks,
-            () => CheckUserInterrupted(baselineEpoch, abortOnUser),
+            () => GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: true),
             () => SendInputsChecked([MakeMouseInput(dx, dy, moveAbs)], targetHwnd, null),
             () =>
             {
@@ -1471,14 +1558,15 @@ public sealed class InputEngine : IInputBackend
         string text,
         bool useShiftEnterForNewlines,
         long? baselineEpoch,
-        bool abortOnUser)
+        bool abortOnUser,
+        Func<string?>? abortCheck)
     {
         return RunCheckedUnicodePipeline(
             text,
             useShiftEnterForNewlines,
             chunkChars: 96,
             inputTag: CurrentInputTag,
-            isUserInterrupted: () => CheckUserInterrupted(baselineEpoch, abortOnUser),
+            getAbortCode: () => GetMidActionAbortCode(baselineEpoch, abortOnUser, abortCheck, targetHwnd, checkForeground: true),
             sendChunk: chunk => SendInputsChecked(chunk, targetHwnd, useShiftEnterForNewlines ? [0x10] : null),
             sleep: Thread.Sleep);
     }
@@ -1499,11 +1587,12 @@ public sealed class InputEngine : IInputBackend
         catch { return false; }
     }
 
-    private InputSendOutcome PasteTextPreservingClipboard(IntPtr targetHwnd, string text)
+    private InputSendOutcome PasteTextPreservingClipboard(IntPtr targetHwnd, string text, Func<string?>? getAbortCode = null)
     {
         string? previous = null;
         bool hadText = false;
         bool writeOk = false;
+        uint seqAfterWrite = 0;
 
         StaRunner.Run(() =>
         {
@@ -1515,6 +1604,7 @@ public sealed class InputEngine : IInputBackend
                     hadText = true;
                 }
                 Clipboard.SetText(text);
+                seqAfterWrite = Win32.GetClipboardSequenceNumber();
                 writeOk = true;
             }
             catch
@@ -1529,10 +1619,21 @@ public sealed class InputEngine : IInputBackend
         }
 
         Thread.Sleep(20);
+        if (getAbortCode?.Invoke() is string prePasteAbort)
+        {
+            // Restore only if user hasn't concurrently copied something else (clipboard sequence unchanged)
+            if (hadText && previous != null && Win32.GetClipboardSequenceNumber() == seqAfterWrite)
+            {
+                StaRunner.Run(() => { try { Clipboard.SetText(previous); } catch { } });
+            }
+            return new InputSendOutcome(false, prePasteAbort, null, $"Paste aborted before Ctrl+V ({prePasteAbort}).");
+        }
+
         var pasteOutcome = SendHardwareHotkeyChecked(targetHwnd, "ctrl+v");
         Thread.Sleep(60);
 
-        if (hadText && previous != null)
+        // Protect concurrent user copy: restore previous text ONLY if clipboard sequence is still ours!
+        if (hadText && previous != null && Win32.GetClipboardSequenceNumber() == seqAfterWrite)
         {
             StaRunner.Run(() =>
             {
@@ -1656,7 +1757,8 @@ public sealed class InputEngine : IInputBackend
         string inputAction,
         ForegroundExecutionContext? fgCtx,
         Action<BrokerRequest> populate,
-        out ActionResult result)
+        out ActionResult result,
+        int timeoutMs = 10000)
     {
         result = default!;
         if (_isBrokerExecutor || !_hud.Enabled) return false;
@@ -1680,7 +1782,21 @@ public sealed class InputEngine : IInputBackend
         {
             var winInfo = targetHwnd != IntPtr.Zero ? _windows.BuildWindowInfo(targetHwnd) : null;
             var leaseResp = _hud.AcquireDesktopLease(targetHwnd, winInfo?.ProcessId ?? 0, winInfo?.ProcessName, BrokerIpcConstants.HardMaxDesktopLeaseMs);
-            if (leaseResp == null) return false; // Broker v2 unavailable (e.g. headless/mock test) -> fall through to local engine
+            if (leaseResp == null)
+            {
+                // CRITICAL P0-2 (C03.engine): When HUD/Broker is enabled, NEVER silently bypass Broker to local SendInput!
+                result = new ActionResult
+                {
+                    Success = false,
+                    Action = inputAction,
+                    Delivery = "blocked",
+                    ErrorCode = "broker_unavailable",
+                    Retryable = false,
+                    TargetHwndHex = FormatHwndOrNull(targetHwnd),
+                    Message = "WinPilot Broker v2 did not grant a desktop lease; refusing to bypass Broker to local foreground input."
+                };
+                return true;
+            }
 
             if (!leaseResp.Ok || string.IsNullOrWhiteSpace(leaseResp.LeaseId))
             {
@@ -1722,7 +1838,7 @@ public sealed class InputEngine : IInputBackend
             };
             populate(req);
 
-            var resp = _hud.ExecuteForegroundThroughBroker(req, 10000);
+            var resp = _hud.ExecuteForegroundThroughBroker(req, timeoutMs);
             if (resp == null)
             {
                 result = new ActionResult
@@ -1758,19 +1874,21 @@ public sealed class InputEngine : IInputBackend
         }
     }
 
-    private static ActionResult UserInterruptedResult(string action, IntPtr hwnd, int? x, int? y, long ms) => new()
+    private static ActionResult AbortedActionResult(string action, string errorCode, IntPtr hwnd, int? x, int? y, long ms) => new()
     {
         Success = false,
         Action = action,
-        Delivery = "interrupted",
-        ErrorCode = "user_interrupted",
+        Delivery = errorCode is "stopped_by_user" or "paused_by_user" ? "paused" : "interrupted",
+        ErrorCode = errorCode,
         Retryable = false,
         FocusRestored = false,
         CursorRestored = false,
         TargetHwndHex = FormatHwndOrNull(hwnd),
         TargetScreenX = x,
         TargetScreenY = y,
-        Message = "User or external input took over; foreground action aborted immediately without restoring focus or cursor.",
+        Message = errorCode == "user_interrupted"
+            ? "User or external input took over; foreground action aborted immediately without restoring focus or cursor."
+            : $"Foreground action aborted mid-flight ({errorCode}) without restoring focus or cursor.",
         ElapsedMs = ms
     };
 
