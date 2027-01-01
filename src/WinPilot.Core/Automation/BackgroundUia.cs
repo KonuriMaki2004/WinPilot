@@ -72,9 +72,15 @@ internal sealed class BackgroundUia(nint hwnd, string action, Func<string?>? che
                 !string.Equals(Win32.GetWindowClass((nint)current.NativeWindowHandle), cls, StringComparison.OrdinalIgnoreCase))
                 return "provider_unverified";
 
-            if (framework == "WinForm" && ((operation == "click" && button &&
-                    cls.StartsWith("WindowsForms10.Button.app.", StringComparison.OrdinalIgnoreCase)) ||
-                (operation == "type" && edit && cls.StartsWith("WindowsForms10.Edit.app.", StringComparison.OrdinalIgnoreCase))))
+            // A single .NET 9 WinForms TextBox ValuePattern setter raised
+            // two raw TextChanged notifications in both the UIA and legacy
+            // provider probes. Re-reading the final value cannot detect
+            // duplicate application callbacks. Do not send even the first one.
+            if (framework == "WinForm" && operation == "type" && edit &&
+                cls.StartsWith("WindowsForms10.Edit.app.", StringComparison.OrdinalIgnoreCase))
+                return "provider_may_repeat";
+            if (framework == "WinForm" && operation == "click" && button &&
+                cls.StartsWith("WindowsForms10.Button.app.", StringComparison.OrdinalIgnoreCase))
                 return null;
             if (framework == "Win32" && operation == "type" && edit && cls.Equals("Edit", StringComparison.OrdinalIgnoreCase))
                 return null;

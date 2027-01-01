@@ -251,6 +251,24 @@ internal static partial class Program
         [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
         public Point Next(int tick) => new(_origin.X + (tick * 7) % 315, _origin.Y + tick % 14);
         public bool OnPad(Point p) => WindowFromPoint(p) == _padHandle;
+        // The foreground application edits its own sample draft. No global key
+        // input or clipboard. Return a system-wide monotonic timestamp for
+        // comparison with both independent background handler intervals.
+        public Task<long> EditDraftAsync(int index) => InvokeAsync(() =>
+        {
+            if (!Owns(DesktopState.Read()) || _lostFocus != 0 || _text.Text != _draft ||
+                _text.SelectionStart != _start || _text.SelectionLength != _length)
+                throw new Exception("The draft or selection changed before a local edit.");
+            const string sample = "测试计划书修订稿。";
+            string addition = sample[index % sample.Length].ToString();
+            _text.AppendText(addition);
+            long tick = Stopwatch.GetTimestamp();
+            _draft += addition;
+            _text.Select(_start, _length);
+            if (_text.Text != _draft || !Owns(DesktopState.Read()) || _lostFocus != 0)
+                throw new Exception("The foreground draft edit failed.");
+            return tick;
+        });
         public Task VerifyAsync() => InvokeAsync(() =>
         {
             if (!Owns(DesktopState.Read()) || _lostFocus != 0) throw new Exception("Editor lost keyboard focus.");

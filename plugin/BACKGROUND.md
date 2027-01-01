@@ -1,6 +1,6 @@
 # 保护前台的后台操作 · Window-bound background sessions
 
-**v0.4.0-rc.1 · Windows x64 · MCP stdio**
+**v0.4.0-rc.2 · Windows x64 · MCP stdio**
 
 前台继续写文档，两个 Agent 分别在已打开的窗口中填表、按按钮、读结果。每个受保护的 MCP 进程只绑定一个顶层窗口。它使用控件提供的 UI Automation 接口，不移动系统指针，不合成键盘输入，不写剪贴板，也不申请前台焦点。虚拟光标只负责显示。应用自身仍可能打开对话框或切到前台。
 
@@ -39,7 +39,14 @@
 | `winpilot_batch` | 同一窗口按序执行 type、click、wait。先检查整批权限。无断言的 click 只能放在最后一次写入处。默认 `snapshotAfter=true`，会请求目标窗口图像。 |
 | `winpilot_hud` | 仅 `status`、`pause`、`stop`。无法从此会话修改模式、更换目标、隐藏胶囊或解除用户暂停。 |
 
-已实测范围为标准 WPF TextBox / Button、WinForms Edit / Button 和 Win32 EDIT。原生 Win32 BUTTON 在实测中可能激活窗口，会在投递前返回 `provider_may_focus`。其他提供程序、OCR 引用、坐标、拖拽、滚动、快捷键、自动回车、窗口管理以及自动恢复最小化均不开放。窗口的应用逻辑、插件与定制控件可能有额外副作用，首次使用请在可丢弃的文档测试。
+保护模式按控件的 UIA 提供程序判断。标准 WPF TextBox / Button、WinForms Button 和 Win32 EDIT 已通过实测。窗口内的每个控件分别判定，包括同一个窗口中的不同文本框。
+
+| 暂停支持的操作 | 原因 |
+| --- | --- |
+| 写 WinForms TextBox | .NET 9 测试程序中一次设值触发了两次 `TextChanged`。业务可能执行两次。投递前返回 `provider_may_repeat`。 |
+| 触发原生 Win32 BUTTON | 应用可能被激活。投递前返回 `provider_may_focus`。 |
+
+以上拒绝覆盖单步与整批预检。不要换用普通模式重放。未验证的提供程序、OCR 引用、坐标、拖拽、滚动、快捷键、自动回车、窗口管理以及自动恢复最小化均不开放。应用逻辑、插件与定制控件可能有额外副作用，首次使用请在可丢弃的文档测试。
 
 ## 一次可核验的操作
 
@@ -84,6 +91,6 @@
 
 Launch one stdio server per user-approved window with `winpilot mcp --background-window 0xHWND`. Resolve an up-to-date `hwndHex` with `winpilot windows --visible-only`. Give each agent only its own entry from the configuration example. Verify the bound handle in the initialization response and the HUD before use. A matching HUD is required. Keep the default ordinary server and unrestricted input tools out of the protected workflow.
 
-Use the snapshot and batch arguments above. The protected tools support observation, waiting, literal replacement or append for approved Edit providers and Invoke for approved Buttons. No foreground fallback, physical input, clipboard writes or desktop capture is available. Win32 BUTTON is refused. Standard WPF and WinForms fields and buttons, plus native Win32 EDIT, were tested on Windows 11. Applications can still activate themselves.
+Use the snapshot and batch arguments above. The protected tools support observation, waiting, literal replacement or append for approved Edit providers and Invoke for approved Buttons. No foreground fallback, physical input, clipboard writes or desktop capture is available. The tested controls are WPF TextBox and Button, WinForms Button and native Win32 EDIT. Win32 BUTTON is refused for focus risk. WinForms TextBox writes are refused because one setter triggered two TextChanged callbacks in a .NET 9 application. Applications can still activate themselves.
 
 Separate applications can write concurrently. A shared PID or executable name serializes writes. The 3-second grant covers the entire batch. Assign a single writer for a shared document across different apps. Stop on interference or an uncertain result. Read `delivery`, `verification`, `mayHaveApplied` and `foregroundImpact` independently. Observe before deciding what remains. Never replay a possibly delivered action. Respect pauses and stops. Rebind only with user approval after losing a window or a Broker connection.

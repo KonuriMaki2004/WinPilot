@@ -9,7 +9,7 @@ namespace WinPilot.BackgroundTests;
 
 internal static partial class Program
 {
-    private enum Fixture { WinForms, Native, Wpf, Mixed }
+    private enum Fixture { WinForms, Native, Wpf, Mixed, Cross }
 
     [STAThread]
     private static int Main(string[] args)
@@ -43,7 +43,7 @@ internal static partial class Program
             int index = Array.IndexOf(args, "--rounds");
             int rounds = index < 0 ? 5 : Math.Clamp(int.Parse(args[index + 1]), 1, 200);
             var fixture = args.Contains("--native") ? Fixture.Native : args.Contains("--wpf") ? Fixture.Wpf
-                : args.Contains("--mixed") ? Fixture.Mixed : Fixture.WinForms;
+                : args.Contains("--cross") ? Fixture.Cross : args.Contains("--mixed") ? Fixture.Mixed : Fixture.WinForms;
             ApplicationConfiguration.Initialize();
             if (args.Contains("--patterns"))
             {
@@ -62,6 +62,7 @@ internal static partial class Program
         catch (Exception ex)
         {
             Console.Error.WriteLine("FAIL " + ex.Message);
+            Console.Error.WriteLine($"{ex.GetType().Name} 0x{ex.HResult:X8} at {ex.StackTrace}");
             return 1;
         }
     }
@@ -70,14 +71,23 @@ internal static partial class Program
     {
         bool native = fixture == Fixture.Native;
         if (native && !protect) throw new Exception("Win32 Button is a deny-only protected regression.");
-        using var a = new Target(exe, "A", protect, fixture);
-        using var b = new Target(exe, "B", protect, fixture);
+        bool cross = fixture == Fixture.Cross;
+        if (cross && (!protect || !flags.Contains("--editor")))
+            throw new Exception("Cross requires protected clients and a foreground test editor.");
+        using var a = new Target(exe, "A", protect, cross ? Fixture.Mixed : fixture);
+        using var b = new Target(exe, "B", protect, cross ? Fixture.Wpf : fixture);
         var editor = flags.Contains("--editor") ? await PlanEditor.OpenAsync() : null;
         try
         {
             using (var startup = new FocusEvents())
             {
                 await Task.WhenAll(a.StartAsync(), b.StartAsync());
+                if (cross)
+                {
+                    a.AlignTestWindow();
+                    b.AlignTestWindow();
+                    await Task.Delay(150);
+                }
                 if (!GetWindowRect(a.Handle, out var left) || !GetWindowRect(b.Handle, out var right) ||
                     left != right || left.Right <= left.Left || left.Bottom <= left.Top) throw new Exception("Target windows must completely overlap.");
                 await Task.Delay(250);
@@ -106,6 +116,7 @@ internal static partial class Program
         Point expected = before.Cursor;
         int moves = 0;
         int samples = 0, overlappingWrites = 0, overlappingInvokes = 0;
+        int foregroundEdits = 0, tripleOverlapRounds = 0;
         using var events = new FocusEvents();
         var duration = Stopwatch.StartNew();
         using var stop = new CancellationTokenSource();
@@ -134,11 +145,37 @@ internal static partial class Program
             for (int n = 1; n <= rounds; n++)
             {
                 await Task.WhenAll(a.SnapshotAsync(), b.SnapshotAsync());
-                await Task.WhenAll(a.WriteAsync(n), b.WriteAsync(n));
+                var writes = Task.WhenAll(a.WriteAsync(n), b.WriteAsync(n));
+                List<long>? edited = null;
+                if (fixture == Fixture.Cross)
+                {
+                    edited = [];
+                    while (!writes.IsCompleted)
+                    {
+                        await Task.WhenAny(writes, Task.Delay(12));
+                        if (!writes.IsCompleted) edited.Add(await editor!.EditDraftAsync(foregroundEdits++));
+                    }
+                    await writes;
+                    if (edited.Any(tick => a.InHandler(tick) && b.InHandler(tick))) tripleOverlapRounds++;
+                }
+                else await writes;
                 if (a.Overlaps(b)) overlappingWrites++;
                 if (monitor.IsFaulted) await monitor;
+                long start = a.StartTimestamp;
+                long aEnd = a.EndTimestamp, bStart = b.StartTimestamp, bEnd = b.EndTimestamp;
                 await Task.WhenAll(a.ApplyAsync(n), b.ApplyAsync(n));
                 if (!denyClick && a.Overlaps(b)) overlappingInvokes++;
+                if (edited != null)
+                {
+                    Console.WriteLine("CROSS " + JsonSerializer.Serialize(new
+                    {
+                        round = n, frequency = Stopwatch.Frequency,
+                        writes = new long[] { 0, aEnd - start, bStart - start, bEnd - start },
+                        draft = edited.Select(t => t - start),
+                        invokes = new long[] { a.StartTimestamp - start, a.EndTimestamp - start,
+                            b.StartTimestamp - start, b.EndTimestamp - start }
+                    }));
+                }
                 if (monitor.IsFaulted) await monitor;
                 if (editor != null) await editor.VerifyAsync();
             }
@@ -163,6 +200,9 @@ internal static partial class Program
             protect, fixture = fixture.ToString(), rounds, writes = rounds * 2, invokes = denyClick ? 0 : rounds * 2,
             deniedInvokes = denyClick ? rounds * 2 : 0, overlappingWrites, overlappingInvokes,
             samples, nativeSetMessages = a.NativeSets + b.NativeSets, foregroundEvents = events.Foreground, focusChanges = events.FocusChanges,
+            deniedManagedWrites = a.ManagedRefusals + b.ManagedRefusals,
+            managedTextChanged = a.ManagedChanges + b.ManagedChanges,
+            foregroundEdits, tripleOverlapRounds,
             editorChecks = editor?.Checks, imeOpen = editor?.ImeOpen, candidateBytes = editor?.CandidateBytes,
             compositionBytes = editor?.CompositionBytes, liveIme = editor?.LiveCandidates,
             imeOpens = editor?.CandidateOpens, imeCloses = editor?.CandidateCloses,
@@ -182,6 +222,8 @@ internal static partial class Program
             throw new Exception("Foreground or keyboard focus changed during delivery.");
         if (rounds >= 5 && (overlappingWrites == 0 || (!denyClick && overlappingInvokes == 0)))
             throw new Exception("No overlap in target-side handlers.");
+        if (rounds >= 5 && fixture == Fixture.Cross && tripleOverlapRounds == 0)
+            throw new Exception("No actual draft edit during overlapping target-side writes.");
         Console.WriteLine("PASS two independent MCP clients with target-side verification.");
     }
 
@@ -211,6 +253,7 @@ internal static partial class Program
     [StructLayout(LayoutKind.Sequential)]
     private readonly record struct NativeRect(int Left, int Top, int Right, int Bottom);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(nint hwnd, out NativeRect rect);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int w, int h, uint flags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
 
     private sealed partial class Target : IDisposable
@@ -235,6 +278,8 @@ internal static partial class Program
         }
         private long _start, _end;
         public int NativeSets { get; private set; }
+        public int ManagedRefusals { get; private set; }
+        public int ManagedChanges { get; private set; }
         public Target(string exe, string tag, bool protect, Fixture fixture = Fixture.WinForms, Target? sameApplication = null)
         {
             this.exe = exe;
@@ -252,8 +297,17 @@ internal static partial class Program
             }, tag);
         }
         public bool Overlaps(Target other) => Math.Max(_start, other._start) < Math.Min(_end, other._end);
+        public long StartTimestamp => _start;
+        public long EndTimestamp => _end;
+        public bool InHandler(long tick) => _start <= tick && tick < _end;
+        public void AlignTestWindow()
+        {
+            CheckOwner();
+            if (_shared || !_createdHost || !SetWindowPos(Handle, 1, 86, 138, 400, 410, 0x10))
+                throw new Exception("Could not align the two disposable fixtures without activating them.");
+        }
         private Process? _server;
-        private string _window = "", _snapshot = "", _edit = "", _button = "";
+        private string _window = "", _snapshot = "", _edit = "", _button = "", _managed = "";
         private int _seq;
         private static Process Launch(string path, params string[] args)
         {
@@ -271,22 +325,32 @@ internal static partial class Program
             => await process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(12))
                 ?? throw new Exception("Test process exited unexpectedly.");
 
-        public async Task StartAsync()
+        // Only the test runner's diagnostic client shares a managed UIA
+        // process. Two concurrent first FromHandle calls can return E_FAIL.
+        // The two MCP processes, snapshots and measured actions stay parallel.
+        private static readonly object Inspection = new();
+        private void DescribeFixture()
         {
-            if (!_shared) _window = await ReadAsync(_form);
-            CheckOwner();
-            if (!_shared && tag == "A") await Task.Run(() =>
+            lock (Inspection)
             {
-                var root = System.Windows.Automation.AutomationElement.FromHandle(new(Convert.ToInt64(_window, 16)));
+                CheckOwner();
+                var root = System.Windows.Automation.AutomationElement.FromHandle(Handle);
                 var controls = root.FindAll(System.Windows.Automation.TreeScope.Descendants,
                     System.Windows.Automation.Condition.TrueCondition);
                 foreach (System.Windows.Automation.AutomationElement el in controls)
                 {
                     var info = el.Current;
-                    if (info.Name == "Field-A" || info.Name == "Apply-A")
-                        Console.WriteLine($"test provider {info.FrameworkId} {info.ClassName} {info.ControlType.ProgrammaticName}");
+                    if (info.Name == "Field-" + tag || info.Name == "Apply-" + tag || info.Name == "Managed-" + tag)
+                        Console.WriteLine($"test provider {tag} {info.FrameworkId} {info.ClassName} {info.ControlType.ProgrammaticName}");
                 }
-            });
+            }
+        }
+
+        public async Task StartAsync()
+        {
+            if (!_shared) _window = await ReadAsync(_form);
+            CheckOwner();
+            if (!_shared) await Task.Run(DescribeFixture);
             _server = _protect
                 ? Launch(exe, "mcp", "--background-window", _window, "--agent-name", "WP-Test-" + tag,
                     "--cursor-theme", tag == "A" ? "dragon" : "gemini")
@@ -355,10 +419,20 @@ internal static partial class Program
             }
             _edit = Ref("Edit", "Field");
             _button = Ref("Button", "Apply");
+            if (_fixture == Fixture.WinForms) _managed = Ref("Edit", "Managed");
         }
 
         public async Task WriteAsync(int n)
         {
+            if (_protect && _fixture == Fixture.WinForms)
+            {
+                var refusal = JsonSerializer.Deserialize<JsonElement>(await CallAsync("winpilot_type", new
+                {
+                    snapshotId = _snapshot, refId = _managed, text = $"{tag}-{n}", textMode = "replace"
+                }, "provider_may_repeat"));
+                if (refusal.GetProperty("mayHaveApplied").GetBoolean()) throw new Exception("Duplicate-prone setter was issued.");
+                ManagedRefusals++;
+            }
             string raw = await CallAsync("winpilot_type", new
             {
                 window = _window, snapshotId = _snapshot, refId = _edit,
@@ -405,8 +479,13 @@ internal static partial class Program
                 await _form.StandardInput.WriteLineAsync("state");
                 var state = JsonSerializer.Deserialize<JsonElement>(await ReadAsync(_form));
                 NativeSets = state.GetProperty("setTextCalls").GetInt32();
-                if (_fixture is Fixture.Native or Fixture.Mixed && NativeSets != textIndex ||
-                    _fixture == Fixture.WinForms && (NativeSets < textIndex || NativeSets > 2 * textIndex))
+                if (_fixture == Fixture.WinForms)
+                {
+                    ManagedChanges = state.GetProperty("managedNotifications").GetInt32();
+                    if (state.GetProperty("managedSets").GetInt32() != 0 || ManagedChanges != 0)
+                        throw new Exception("A rejected WinForms TextBox received a setter or TextChanged.");
+                }
+                if (_fixture is Fixture.Native or Fixture.Mixed or Fixture.WinForms && NativeSets != textIndex)
                     throw new Exception($"Unexpected provider WM_SETTEXT count on {tag} {state}");
                 if (state.GetProperty("activations").GetInt32() != 0 || state.GetProperty("focused").GetBoolean() ||
                     state.GetProperty("mouseDowns").GetInt32() != 0 || state.GetProperty("wrongValues").GetInt32() != 0)

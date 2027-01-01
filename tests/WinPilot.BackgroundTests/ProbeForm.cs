@@ -8,26 +8,71 @@ namespace WinPilot.BackgroundTests;
 // The test never sends hardware input or asks an application outside this fixture to act.
 internal sealed class ProbeForm : Form
 {
-    private sealed class ProbeField : TextBox
+    // A real user32 EDIT in a WinForms Form. Keep the framework's own
+    // TextBox next to it as a separate negative control, never a substitute.
+    private sealed class ProbeField : NativeWindow
     {
-        public int SetTextCalls;
+        private nint _parent;
+        public int SetTextCalls, FocusEvents, MouseDowns;
         public int DeferMs;
+        private bool _applying;
         private System.Windows.Forms.Timer? _deferred;
+
+        public void Install(nint parent, string tag)
+        {
+            _parent = parent;
+            if (CreateWindowExW(0, "STATIC", "Field-" + tag, 0x50000000, 10, 12, 70, 25, parent, 91, 0, 0) == 0)
+                throw new Exception("Label creation failed.");
+            CreateEdit();
+        }
+
+        private void CreateEdit()
+        {
+            var field = CreateWindowExW(0, "EDIT", "", 0x50810080, 82, 10, 152, 24, _parent, 92, 0, 0);
+            if (field == 0) throw new Exception("Native edit creation failed.");
+            AssignHandle(field);
+        }
+
+        public string Text
+        {
+            get
+            {
+                var buffer = new System.Text.StringBuilder(256);
+                GetWindowTextW(Handle, buffer, buffer.Capacity);
+                return buffer.ToString();
+            }
+        }
+
+        public bool ReadOnly
+        {
+            set
+            {
+                if (SendMessageW(Handle, 0x00CF, value ? 1 : 0, 0) == 0)
+                    throw new Exception("Could not configure the read-only fixture.");
+            }
+        }
+
         public bool Rebuild()
         {
             var old = Handle;
-            RecreateHandle();
+            ReleaseHandle();
+            if (!DestroyWindow(old)) return false;
+            CreateEdit();
             SetTextCalls = 0;
             return old != Handle;
         }
+
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == 0x0007) FocusEvents++;
+            if (m.Msg == 0x0201) MouseDowns++;
+            if (m.Msg == 0x000C && !_applying) SetTextCalls++;
             if (m.Msg == 0x000C && DeferMs > 0)
             {
-                // Simulate an editor which acknowledges the setter before committing.
+                // Acknowledge before committing, counting every provider attempt.
                 if (_deferred == null)
                 {
-                    var value = Marshal.PtrToStringUni(m.LParam);
+                    var value = Marshal.PtrToStringUni(m.LParam) ?? "";
                     _deferred = new System.Windows.Forms.Timer { Interval = DeferMs };
                     _deferred.Tick += (_, _) =>
                     {
@@ -35,17 +80,50 @@ internal sealed class ProbeForm : Form
                         _deferred.Dispose();
                         _deferred = null;
                         DeferMs = 0;
-                        Text = value;
+                        _applying = true;
+                        try { SetWindowTextW(Handle, value); }
+                        finally { _applying = false; }
                     };
                     _deferred.Start();
                 }
                 m.Result = 1;
                 return;
             }
+            base.WndProc(ref m);
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern nint CreateWindowExW(uint ex, string cls, string name, uint style,
+            int x, int y, int w, int h, nint parent, nint id, nint instance, nint param);
+        [DllImport("user32.dll")] private static extern bool DestroyWindow(nint hwnd);
+        [DllImport("user32.dll")] private static extern nint SendMessageW(nint hwnd, uint msg, nint w, nint l);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextW(nint hwnd, System.Text.StringBuilder text, int size);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool SetWindowTextW(nint hwnd, string title);
+    }
+
+    private sealed class ManagedField : TextBox
+    {
+        public int SetTextCalls, Notifications;
+        protected override void WndProc(ref Message m)
+        {
             if (m.Msg == 0x000C) SetTextCalls++;
             base.WndProc(ref m);
         }
     }
+
+    protected override void WndProc(ref Message m)
+    {
+        // Count every EN_CHANGE independently, even when the payload repeats.
+        if (m.Msg == 0x111 && m.LParam != 0 && m.LParam == _field?.Handle &&
+            ((m.WParam >> 16) & 0xffff) == 0x300)
+        {
+            _writes++;
+            if (!_allowLiteral && _field.Text != $"{_tag}-{_writes}") _wrongValues++;
+            MeasureHandler();
+        }
+        base.WndProc(ref m);
+    }
+
     private sealed class TestDialog : Form
     {
         protected override bool ShowWithoutActivation => true;
@@ -56,7 +134,8 @@ internal sealed class ProbeForm : Form
     private bool _allowLiteral;
     private int _focusEvents;
     private TestDialog? _dialog;
-    private readonly ProbeField _field = new() { Bounds = new Rectangle(15, 12, 220, 25) };
+    private readonly ProbeField _field = new();
+    private readonly ManagedField _managed = new() { Bounds = new Rectangle(15, 118, 220, 25) };
     private readonly Button _button = new() { Bounds = new Rectangle(15, 48, 220, 30) };
     private readonly CheckBox _toggle = new() { Bounds = new Rectangle(15, 88, 220, 26) };
     private readonly System.Windows.Forms.Timer _deadline = new() { Interval = 240000 };
@@ -75,27 +154,17 @@ internal sealed class ProbeForm : Form
         StartPosition = FormStartPosition.Manual;
         Location = new Point(86, 138);
         FormBorderStyle = FormBorderStyle.FixedToolWindow;
-        ClientSize = new Size(252, 128);
-        _field.AccessibleName = $"Field-{tag}";
+        ClientSize = new Size(252, 158);
+        _managed.AccessibleName = $"Managed-{tag}";
         _button.AccessibleName = _button.Text = $"Apply-{tag}";
         _toggle.AccessibleName = _toggle.Text = $"Toggle-{tag}";
-        Controls.AddRange([_field, _button, _toggle]);
+        Controls.AddRange([_managed, _button, _toggle]);
         foreach (Control child in Controls)
         {
             child.MouseDown += (_, _) => _mouseDowns++;
             child.GotFocus += (_, _) => _focusEvents++;
         }
-        string previous = "";
-        _field.TextChanged += (_, _) =>
-        {
-            // A single .NET 9 WinForms provider call can set Text and also put_accValue.
-            // Count business transitions independently of lower level WM_SETTEXT.
-            if (_field.Text == previous) return;
-            previous = _field.Text;
-            _writes++;
-            if (!_allowLiteral && _field.Text != $"{_tag}-{_writes}") _wrongValues++;
-            MeasureHandler();
-        };
+        _managed.TextChanged += (_, _) => _managed.Notifications++;
         _button.Click += (_, _) =>
         {
             if (_field.Text != $"{_tag}-{++_clicks}") _wrongValues++;
@@ -112,7 +181,8 @@ internal sealed class ProbeForm : Form
         Activated += (_, _) => _activations++;
         Shown += (_, _) =>
         {
-            _field.SetTextCalls = 0;
+            _field.Install(Handle, tag);
+            _managed.SetTextCalls = _managed.Notifications = 0;
             SetWindowPos(Handle, new IntPtr(1), 0, 0, 0, 0, 0x13); // bottom, no move/resize/activation
             Console.WriteLine($"0x{Handle.ToInt64():X8}");
             _deadline.Start();
@@ -165,8 +235,9 @@ internal sealed class ProbeForm : Form
             {
                 activations = _activations, writes = _writes, clicks = _clicks, wrongValues = _wrongValues,
                 start = _start, end = _end, setTextCalls = _field.SetTextCalls,
-                mouseDowns = _mouseDowns, toggled = _toggle.Checked,
-                focused = ContainsFocus || _focusEvents > 0, value = _field.Text, minimized = WindowState == FormWindowState.Minimized,
+                managedSets = _managed.SetTextCalls, managedNotifications = _managed.Notifications,
+                mouseDowns = _mouseDowns + _field.MouseDowns, toggled = _toggle.Checked,
+                focused = ContainsFocus || _focusEvents > 0 || _field.FocusEvents > 0, value = _field.Text, minimized = WindowState == FormWindowState.Minimized,
                 dialog = _dialog?.Visible == true
             });
             Console.WriteLine(JsonSerializer.Serialize(state));

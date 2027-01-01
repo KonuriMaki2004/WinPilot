@@ -17,7 +17,7 @@ When initialization names a protected window, or `winpilot_hud(command="status")
 
 1. Use `winpilot_snapshot(includeScreenshot=false, includeOcr="never")` for a UIA-only read. Omit `window`. Only use the returned `snapshotId` and `e*` refs from this session.
 2. For an approved Edit, supply literal `text` and `textMode="replace"` or `"append"`. For an approved Button, use `winpilot_click` with an observable `expect`. Without one, an Invoke only confirms dispatch. Observe again before writing.
-3. Keep a batch under three seconds. Only type, click and wait are available. For text-only workflows pass `snapshotAfter=false` and issue a separate UIA-only snapshot.
+3. Keep a batch under three seconds. Only type, click and wait are available. For text-only workflows pass `snapshotAfter=false` and issue a separate UIA-only snapshot. Respect `provider_may_repeat` on WinForms TextBox and `provider_may_focus` on native Win32 BUTTON.
 4. Stop on interference, a pause, an invalid session or an unknown result. Report possible effects when `mayHaveApplied` is true. Never replay a batch or switch to the ordinary tools, CLI, a different target or real input to bypass a refusal. The protected HUD accepts status, pause and stop only.
 
 The following workflow and CLI examples apply to ordinary sessions. All sessions must respect user controls and authorization.

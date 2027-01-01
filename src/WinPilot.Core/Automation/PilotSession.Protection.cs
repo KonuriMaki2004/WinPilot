@@ -130,7 +130,12 @@ public sealed partial class PilotSession : IDisposable
         {
             Action = action, ErrorCode = code, Delivery = "blocked", Retryable = false,
             TargetHwndHex = ProtectedWindow, ForegroundImpact = "not_attempted", MayHaveApplied = false,
-            Message = $"Protected background action blocked ({code}). No input issued."
+            Message = code switch
+            {
+                "provider_may_repeat" => "WinForms TextBox can raise duplicate change notifications for one edit. No input issued.",
+                "provider_may_focus" => "The control may activate its window. No input issued.",
+                _ => $"Protected background action blocked ({code}). No input issued."
+            }
         };
         RecordActionAudit(result, null);
         return result;

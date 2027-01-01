@@ -1,7 +1,7 @@
 {
   "name": "winpilot",
   "displayName": "WinPilot",
-  "version": "0.4.0-rc.1",
+  "version": "0.4.0-rc.2",
   "description": "Native Windows Computer Use engine with a multi-agent Broker, optional window-bound UIA sessions that protect foreground editing, dual-theme translucent Glass HUD (20 languages, gemini & dragon cursors), pooled Windows.Graphics.Capture (WGC) with freshness API, staged UIA ValuePattern verification, batch focus leases, and redacted JSONL audit logging.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

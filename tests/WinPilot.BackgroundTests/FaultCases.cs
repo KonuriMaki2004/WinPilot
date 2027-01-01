@@ -83,6 +83,16 @@ internal static partial class Program
 
             if (a._snapshot == b._snapshot) throw new Exception("Snapshot IDs collided across clients.");
             await a.ExpectDenial("winpilot_type", b.Value(1), "snapshot_expired");
+            await a.ExpectDenial("winpilot_batch", new
+            {
+                snapshotId = a._snapshot, snapshotAfter = false, steps = new object[]
+                {
+                    new { action = "type", refId = a._edit, text = "A-1", textMode = "replace" },
+                    new { action = "type", refId = a._managed, text = "A-1", textMode = "replace" }
+                }
+            }, "provider_may_repeat");
+            await a.CheckAsync(0, 0);
+            Console.WriteLine("PASS duplicate-prone WinForms setter blocked before the first batch mutation.");
             await a.ExpectDenial("winpilot_snapshot", new { window = b._window }, "target_conflict");
             await a.ExpectDenial("winpilot_snapshot", new { fullScreen = true }, "protected_background");
             await a.ExpectDenial("winpilot_snapshot", new { captureMethod = "bitblt" }, "protected_background");
@@ -138,7 +148,8 @@ internal static partial class Program
                 async Task<(string snap, string edit)> Cache()
                 {
                     var disk = await a.Cli(temp, true, "snapshot", "--window", a._window, "--ocr", "never", "--no-screenshot");
-                    var field = disk.GetProperty("elements").EnumerateArray().Single(e => e.GetProperty("controlType").GetString() == "Edit");
+                    var field = disk.GetProperty("elements").EnumerateArray().Single(e =>
+                        e.GetProperty("controlType").GetString() == "Edit" && e.GetProperty("name").GetString() == "Field-A");
                     return (disk.GetProperty("snapshotId").GetString()!, field.GetProperty("refId").GetString()!);
                 }
                 var old = await Cache();

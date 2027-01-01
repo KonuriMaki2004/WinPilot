@@ -4,8 +4,8 @@
 [CmdletBinding()]
 param(
     [switch]$Live,
-    [ValidateSet('Mixed','Wpf','WinForms','Native','Patterns','Faults','HudFaults','Ordinary','Cold','Motion','MotionImage','Ime')]
-    [string[]]$Cases = @('Mixed','Wpf','WinForms','Native','Patterns','Faults','HudFaults','Ordinary','Cold'),
+    [ValidateSet('Mixed','Wpf','Cross','WinForms','Native','Patterns','Faults','HudFaults','Ordinary','Cold','Motion','MotionImage','Ime')]
+    [string[]]$Cases = @('Mixed','Wpf','Cross','WinForms','Native','Patterns','Faults','HudFaults','Ordinary','Cold'),
     [ValidateRange(1, 200)][int]$Rounds = 100,
     [string]$EvidencePath
 )
@@ -123,6 +123,7 @@ function Invoke-LiveCase([string]$CaseName) {
             'WinForms'    { $common }
             'Native'      { $common + '--native' }
             'Wpf'         { $common + '--wpf' }
+            'Cross'       { $common + '--cross' }
             'Motion'      { $common + @('--mixed','--move') }
             'MotionImage' { $common + @('--mixed','--move','--test-image') }
             'Ime'         { $common + @('--mixed','--ime-keys') }
@@ -145,9 +146,12 @@ function Invoke-LiveCase([string]$CaseName) {
             if (-not ($log -clike "$expected*")) { throw "Missing $CaseName assertions." }
             if ($CaseName -notin 'Patterns','Faults','HudFaults') {
                 $metrics = $log | Where-Object { $_.StartsWith('{') } | ConvertFrom-Json
-                $fixture = if ($CaseName -in 'WinForms','Native','Wpf') { $CaseName } else { 'Mixed' }
+                $fixture = if ($CaseName -in 'WinForms','Native','Wpf','Cross') { $CaseName } else { 'Mixed' }
                 if ($metrics.rounds -ne $Rounds -or $metrics.fixture -ne $fixture -or
                     $metrics.protect -ne ($CaseName -ne 'Ordinary') -or $metrics.editorChecks -lt $Rounds -or
+                    ($CaseName -eq 'Cross' -and $Rounds -ge 5 -and $metrics.tripleOverlapRounds -lt 1) -or
+                    ($CaseName -eq 'WinForms' -and ($metrics.deniedManagedWrites -ne (2 * $Rounds) -or
+                        $metrics.managedTextChanged -ne 0 -or $metrics.nativeSetMessages -ne (2 * $Rounds))) -or
                     ($CaseName -like 'Motion*' -and $metrics.moves -lt 10) -or
                     ($CaseName -eq 'MotionImage' -and -not $metrics.imageIntact) -or
                     ($CaseName -eq 'Ime' -and (-not $metrics.liveIme -or $metrics.visibleImeChecks -ne ($Rounds + 1)))) {
