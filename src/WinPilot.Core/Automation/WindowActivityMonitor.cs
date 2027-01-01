@@ -112,7 +112,7 @@ internal sealed class WindowActivityMonitor : IWindowActivity
 
     public WindowActivity Read()
     {
-        var fg = Win32.GetForegroundWindow();
+        nint fg = 0;
         var info = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
         var hwnd = _target.Hwnd;
         string? block = null;
@@ -120,9 +120,20 @@ internal sealed class WindowActivityMonitor : IWindowActivity
         else if (_destroyed || WindowIdentity.Read(hwnd) != _target) block = "window_identity_changed";
         else if (Win32.IsIconic(hwnd)) block = "window_minimized";
         else if (!Win32.IsWindowVisible(hwnd) || Win32.IsWindowCloaked(hwnd)) block = "window_hidden";
-        else if (fg == 0 || !GetGUIThreadInfo(0, ref info)) block = "foreground_unknown";
         else if (!IsWindowEnabled(hwnd) || HasPopup(hwnd)) block = "target_dialog";
-        else if (Related(fg) || Related(info.Focus) || Related(info.Capture)) block = "target_in_use";
+        else
+        {
+            // During activation the two APIs can refer to different foreground
+            // queues. Never accept a mixed sample or hide a known target visit.
+            fg = Win32.GetForegroundWindow();
+            bool valid = GetGUIThreadInfo(0, ref info);
+            var end = Win32.GetForegroundWindow();
+            if (Related(fg) || (end != fg && Related(end)) ||
+                (valid && (Related(info.Active) || Related(info.Focus) || Related(info.Capture))))
+                block = "target_in_use";
+            else if (!valid || fg == 0 || fg != end || info.Active != fg)
+                block = "foreground_unknown";
+        }
         return new(block, Interlocked.Read(ref _visits), fg, info.Focus, Win32.GetClipboardSequenceNumber(), _lastInterruption);
     }
 

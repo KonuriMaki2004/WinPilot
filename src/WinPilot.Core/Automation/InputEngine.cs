@@ -103,7 +103,7 @@ public sealed class InputEngine : IInputBackend
         // Tier 1A: Pure background UIA semantic pattern (left click only, zero physical cursor movement)
         if (!forceFg && btn == "left" && uiaElement != null)
         {
-            var activation = BackgroundUia.Activate(targetHwnd, uiaElement, writer.Check);
+            var activation = BackgroundUia.Activate(targetHwnd, uiaElement, _ => writer.Check());
             if (activation != null)
             {
                 activation.TargetScreenX = screenX;
@@ -357,7 +357,7 @@ public sealed class InputEngine : IInputBackend
         if (!forceFg && uiaElement != null && !effectivePressEnter && !skipUnreliableUiaValue)
         {
             string uiaWriteMode = effectiveClear ? "replace" : (textMode == "replace" ? "replace" : "append");
-            var write = BackgroundUia.SetValue(targetHwnd, uiaElement, text, uiaWriteMode, writer.Check);
+            var write = BackgroundUia.SetValue(targetHwnd, uiaElement, text, uiaWriteMode, _ => writer.Check());
             if (write != null)
             {
                 write.HighlightRectScreen = targetRect;

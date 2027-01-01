@@ -29,7 +29,8 @@ internal static class OfflineRoutingTests
         public WindowIdentity? ReadIdentity(nint hwnd) => Windows.TryGetValue(hwnd, out var w)
             ? new WindowIdentity(w.HwndHex, w.ProcessId, Created, 1, 2, "form") : null;
         public IWindowActivity ObserveWindow(WindowIdentity target) => this;
-        public WindowActivity Read() => new(Block, Visits, ForegroundHwnd, ForegroundHwnd, 1);
+        public Func<WindowActivity>? Sample;
+        public WindowActivity Read() => Sample?.Invoke() ?? new(Block, Visits, ForegroundHwnd, ForegroundHwnd, 1);
         public void Dispose() { }
         public readonly Dictionary<IntPtr, WindowInfoModel> Windows = new();
         public IntPtr ForegroundHwnd;
@@ -220,12 +221,16 @@ internal static class OfflineRoutingTests
         public string? BrokerInstanceId => "hud_inst_1";
         public bool Disconnected;
         public long Revision;
+        public Action<BrokerRequest>? OnRequest;
         public BrokerResponse? SendBackground(BrokerRequest req)
-            => Disconnected ? null : new BrokerResponse
+        {
+            OnRequest?.Invoke(req);
+            return Disconnected ? null : new BrokerResponse
             {
                 Ok = true, SessionId = SessionId, BrokerInstanceId = BrokerInstanceId,
                 BackgroundEpoch = 1, LeaseId = "writer", BackgroundRevision = Revision
             };
+        }
         public long LastKnownLeaseEpoch => 1;
         public long LastKnownUserInputEpoch => 1;
         private DesktopLeaseSummary? _activeLease;
@@ -322,6 +327,116 @@ internal static class OfflineRoutingTests
 
     public static async Task RunAllAsync(Action<string, Action> run, Func<string, Func<Task>, Task> runAsync, Action<bool, string> assert)
     {
+        await runAsync("BG17: an unrelated foreground transition does not cancel a bound observation or wait", async () =>
+        {
+            var (s, w, cap, _, input, _) = CreateHarness();
+            assert(s.ProtectForeground("0x1001") == null, "Bind.");
+            int gaps = 2;
+            w.Sample = () => gaps-- > 0 ? new("foreground_unknown", 0, 0, 0, 1) : new(null, 0, 0x3003, 0x3003, 1);
+            var snap = await s.SnapshotAsync(new() { IncludeScreenshot = false, IncludeOcr = "never" });
+            assert(snap.Success && snap.TargetWindow?.ProcessId == 101 && snap.Elements.Count == 1,
+                $"Short transition dropped observation: {snap.ErrorCode}");
+            gaps = 1;
+            var wait = await s.WaitAsync("Save A", 500);
+            assert(wait.Success && wait.Verification?.Status == "verified" && input.Calls.Count == 0 &&
+                cap.Calls.Count == 0 && w.Calls.Count == 0, $"Lost wait or took foreground: {wait.ErrorCode}");
+        });
+
+        run("BG18: foreground recovery cannot hide takeover, pause, a stale visit or a persistent gap", () =>
+        {
+            foreach (string fault in new[] { "target_in_use", "target_dialog", "window_identity_changed",
+                "observer_unavailable", "paused_by_user", "stopped_by_user", "foreground_changed", "foreground_unknown" })
+            {
+                var (s, w, _, _, input, hud) = CreateHarness();
+                assert(s.ProtectForeground("0x1001") == null, "Bind.");
+                int reads = 0;
+                w.Sample = () =>
+                {
+                    if (++reads == 1 || fault == "foreground_unknown")
+                        return new("foreground_unknown", 0, 0, 0, 1);
+                    if (fault == "foreground_changed") return new(null, 1, 0x3003, 0x3003, 1, fault);
+                    if (fault is "paused_by_user" or "stopped_by_user")
+                    {
+                        hud.GuardProvider = () => new HudStatusResponse { Ok = true, InstanceId = hud.BrokerInstanceId,
+                            UserPaused = fault == "paused_by_user", UserStopped = fault == "stopped_by_user" };
+                        return new(null, 0, 0x3003, 0x3003, 1);
+                    }
+                    return new(fault, 0, 0x1001, 0x1001, 1);
+                };
+                var info = s.GetProtectedWindowInfo(out var error);
+                assert(info == null && error == fault && reads is > 1 and < 20 && input.Calls.Count == 0,
+                    $"{fault} must block the observation, got {error}, {reads} samples.");
+            }
+        });
+
+        await runAsync("BG19: a gap immediately after grant requires live authority before the step", async () =>
+        {
+            foreach (string fault in new[] { "none", "revision", "disconnect", "visit", "dialog" })
+            {
+                var (s, w, _, _, input, hud) = CreateHarness();
+                assert(s.ProtectForeground("0x1001") == null, "Bind.");
+                var snap = await s.SnapshotAsync(new() { IncludeScreenshot = false, IncludeOcr = "never" });
+                bool gap = false;
+                hud.OnRequest = req =>
+                {
+                    if (req.Type != "check_background" || gap) return;
+                    gap = true;
+                    int count = 0;
+                    w.Sample = () =>
+                    {
+                        if (++count == 1) return new("foreground_unknown", 0, 0, 0, 1);
+                        if (fault == "revision") hud.Revision = 1;
+                        if (fault == "disconnect") hud.Disconnected = true;
+                        if (fault == "visit") return new(null, 1, 0x3003, 0x3003, 1, "foreground_changed");
+                        if (fault == "dialog") return new("target_dialog", 1, 0x3003, 0x3003, 1);
+                        return new(null, 0, 0x3003, 0x3003, 1);
+                    };
+                };
+                var batch = await s.ExecuteBatchAsync(
+                    [new() { Action = "wait", WaitForText = "Save A", TimeoutMs = 500, DelayAfterMs = 0 }],
+                    snapshotId: snap.SnapshotId, snapshotAfter: false);
+                string? expected = fault switch { "revision" => "needs_observation", "disconnect" => "broker_unavailable",
+                    "visit" => "foreground_changed", "dialog" => "target_dialog", _ => null };
+                assert(gap && batch.Success == (fault == "none") && batch.ErrorCode == expected &&
+                    batch.CompletedSteps == (fault == "none" ? 1 : 0) && input.Calls.Count == 0,
+                    $"{fault}: completed {batch.CompletedSteps}, error {batch.ErrorCode}.");
+            }
+        });
+
+        run("BG21: a target visit during the recovery HUD check invalidates the sampled foreground", () =>
+        {
+            var (s, w, _, _, _, hud) = CreateHarness();
+            assert(s.ProtectForeground("0x1001") == null, "Bind.");
+            var original = hud.GuardProvider;
+            int calls = 0;
+            hud.GuardProvider = () =>
+            {
+                if (++calls == 2) w.Sample = () => new(null, 1, 0x3003, 0x3003, 1, "foreground_changed");
+                return original();
+            };
+            int reads = 0;
+            w.Sample = () => ++reads == 1 ? new("foreground_unknown", 0, 0, 0, 1) : new(null, 0, 0x3003, 0x3003, 1);
+            assert(s.GetProtectedWindowInfo(out var reason) == null && reason == "foreground_changed",
+                $"Returned an observation from before the HUD check: {reason}");
+        });
+
+        await runAsync("BG22: unresolved foreground invalidates the previous observation even before a grant", async () =>
+        {
+            var (s, w, _, _, input, hud) = CreateHarness();
+            assert(s.ProtectForeground("0x1001") == null, "Bind.");
+            var snap = await s.SnapshotAsync(new() { IncludeScreenshot = false, IncludeOcr = "never" });
+            bool acquired = false;
+            hud.OnRequest = r => acquired |= r.Type == "acquire_background";
+            w.Block = "foreground_unknown";
+            assert(s.GetProtectedWindowInfo(out var error) == null && error == "foreground_unknown", "Lost foreground.");
+            w.Block = null;
+            var batch = await s.ExecuteBatchAsync(
+                [new() { Action = "wait", WaitForText = "Save A", TimeoutMs = 500, DelayAfterMs = 0 }],
+                snapshotId: snap.SnapshotId, snapshotAfter: false);
+            assert(!batch.Success && batch.ErrorCode == "needs_observation" && !acquired && input.Calls.Count == 0,
+                "A previous observation was accepted after foreground tracking failed.");
+        });
+
         await runAsync("BG15: interrupted UIA observations never publish partial refs or matching wait results", async () =>
         {
             foreach (string reason in new[] { "uia_client_unavailable", "uia_timeout", "target_in_use", "paused_by_user" })

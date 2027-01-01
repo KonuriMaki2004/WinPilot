@@ -122,7 +122,7 @@ public sealed partial class PilotSession
                 if (result.ForegroundImpact is string effect and not "not_attempted" &&
                     (effect != "unchanged" || batch.ForegroundImpact == "not_attempted"))
                     batch.ForegroundImpact = effect;
-                if (result.ErrorCode is "target_in_use" or "target_dialog" or "foreground_changed")
+                if (result.ErrorCode is "target_in_use" or "target_dialog" or "foreground_changed" or "foreground_unknown")
                     batch.ForegroundImpact = result.ErrorCode;
                 if (!result.Success)
                 {
@@ -143,7 +143,7 @@ public sealed partial class PilotSession
                         status = lost;
                         Interlocked.Increment(ref _observationEpoch);
                         batch.ErrorCode = lost;
-                        if (lost is "target_in_use" or "target_dialog" or "foreground_changed")
+                        if (lost is "target_in_use" or "target_dialog" or "foreground_changed" or "foreground_unknown")
                             batch.ForegroundImpact = lost;
                         batch.Message = "Authority changed after delivery. Observe the target before continuing.";
                         batch.ElapsedMs = timer.ElapsedMilliseconds;
@@ -177,17 +177,39 @@ public sealed partial class PilotSession
         return batch;
     }
 
-    private string? CheckWriter(BrokerResponse lease, Observation expected, out WindowActivity sample, string? begin = null)
+    private string? CheckWriter(BrokerResponse lease, Observation expected, out WindowActivity sample,
+        string? begin = null, Func<bool>? stillCurrent = null)
     {
-        if (CheckProtection(null, out sample) is string blocked) return blocked;
-        if (sample.Visits != expected.Visits || _observationEpoch != expected.LocalEpoch) return "needs_observation";
-        var grant = BackgroundRpc(begin == null ? "check_background" : "begin_background_write", lease, action: begin);
-        if (!grant.Ok) return grant.ErrorCode ?? "broker_unavailable";
-        if (grant.BackgroundRevision != expected.Revision) return "needs_observation";
-        // Close the IPC round-trip race. No RPC, UIA lookup or logging between
-        // this final sample and invocation of the already resolved pattern.
+        string? Validate(WindowActivity state) => state.Block ??
+            (state.Visits != expected.Visits || Interlocked.Read(ref _observationEpoch) != expected.LocalEpoch
+                ? "needs_observation" : null);
+
+        string? Authorize(string? action, bool waited)
+        {
+            if (waited && stillCurrent != null && !stillCurrent()) return "needs_observation";
+            var grant = BackgroundRpc(action == null ? "check_background" : "begin_background_write", lease, action: action);
+            if (!grant.Ok) return grant.ErrorCode ?? "broker_unavailable";
+            return grant.BackgroundRevision != expected.Revision ? "needs_observation" : null;
+        }
+
+        sample = default;
+        if (CheckBoundAuthority() is string blocked) return blocked;
+        sample = ReadActivity(out bool waited);
+        if (Validate(sample) is string stale) return stale;
+        if (Authorize(begin, waited) is string denied) return denied;
+
+        // A gap after the grant spends the same one recovery opportunity.
+        // Recheck the existing lease, never begin a second write. The last
+        // sample must be fresh with no intervening RPC or UIA lookup.
+        if (!waited)
+        {
+            sample = ReadActivity(out bool gap);
+            string? issue = Validate(sample);
+            if (!gap || issue != null) return issue;
+            if (Authorize(null, true) is string lost) return lost;
+        }
         sample = _protection!.Observer.Read();
-        return sample.Block ?? (sample.Visits != expected.Visits ? "needs_observation" : null);
+        return Validate(sample);
     }
 
     private ActionResult DeliverProtected(BatchStep step, SnapshotCacheEntry ctx, Observation stamp, BrokerResponse lease)
@@ -195,14 +217,20 @@ public sealed partial class PilotSession
         var timer = Stopwatch.StartNew();
         var bound = _protection!;
         var target = bound.Target;
-        if (!TryResolveLiveUia(ctx, ctx.ElementsByRef[step.RefId!], out var live) || live == null)
+        var info = ctx.ElementsByRef[step.RefId!];
+        if (!TryResolveLiveUia(ctx, info, out var live) || live == null)
             return ProtectedDenied(step.Action, "stale_element");
 
         WindowActivity before = default;
         bool began = false;
-        string? Begin()
+        string? Begin(Func<bool>? stillCurrent)
         {
-            string? reason = CheckWriter(lease, stamp, out before, step.Action);
+            bool Revalidate() =>
+                Environment.TickCount64 - ctx.CapturedAtMs is >= 0 and <= ReferenceLifetimeMs &&
+                TryResolveLiveUia(ctx, info, out var current) && current != null &&
+                BackgroundUia.ProviderError(current, step.Action, protect: true) == null &&
+                stillCurrent?.Invoke() == true;
+            string? reason = CheckWriter(lease, stamp, out before, step.Action, Revalidate);
             began = reason == null;
             return reason;
         }
@@ -236,11 +264,11 @@ public sealed partial class PilotSession
             // Invoke can post the application callback. Allow its activation and
             // modal events to reach the monitor before authorizing the next step.
             if (step.Action == "click") Thread.Sleep(40);
-            var after = bound.Observer.Read();
+            var after = ReadActivity(out _);
             var finish = BackgroundRpc("finish_background_write", lease);
             string? issue = after.Block;
             if (after.Visits != before.Visits) issue ??= after.LastInterruption ?? "foreground_changed";
-            result.ForegroundImpact = issue is "target_dialog" or "foreground_changed" or "target_in_use" ? issue :
+            result.ForegroundImpact = issue is "target_dialog" or "foreground_changed" or "target_in_use" or "foreground_unknown" ? issue :
                 (before.Foreground != after.Foreground || before.Focus != after.Focus ||
                 before.ClipboardSequence != after.ClipboardSequence ? "other_activity" : "unchanged");
             result.Verification ??= new VerificationResult

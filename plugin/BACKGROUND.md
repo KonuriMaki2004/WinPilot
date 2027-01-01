@@ -1,6 +1,6 @@
 # 保护前台的后台操作 · Window-bound background sessions
 
-**v0.4.0-rc.2 · Windows x64 · MCP stdio**
+**v0.4.0-rc.3 · Windows x64 · MCP stdio**
 
 前台继续写文档，两个 Agent 分别在已打开的窗口中填表、按按钮、读结果。每个受保护的 MCP 进程只绑定一个顶层窗口。它使用控件提供的 UI Automation 接口，不移动系统指针，不合成键盘输入，不写剪贴板，也不申请前台焦点。虚拟光标只负责显示。应用自身仍可能打开对话框或切到前台。
 
@@ -82,10 +82,13 @@
 | `delivery`、`verification`、`foregroundImpact` | 分别核对投递方式、实际可见效果、前台影响。即使回读成功，前台也可能发生变化。`unchanged` 仅代表本次观察未见变化。 |
 | `mayHaveApplied=true`、`unknown`、`uia_delivery_unknown` | 有可能已经生效。先只读检查业务结果，禁止自动重放。批量调用还要逐项检查 `steps` 和 `completedSteps`。 |
 | `target_in_use`、`foreground_changed`、`target_dialog` | 让用户处理。不会抢回焦点、回拉指针或代按确认。已进入程序的操作无法撤回。 |
+| `foreground_unknown` | 切换其他窗口时若暂时读不到一致的前台状态，会短暂复查。恢复后仍须通过原租约和目标检查。如果状态持续不明，等前台稳定后重新观察。先核对 `mayHaveApplied`，不得自动重放。 |
 | `needs_observation`、`stale_element`、`snapshot_expired` | 重新读取并核实内容。若窗口关闭、重建或身份已变，由用户重新绑定。 |
 | `paused_by_user`、`stopped_by_user`、`hud_unavailable`、`broker_unavailable`、`lease_invalidated` | 停止当前写入流程。确认用户控制与 HUD 状态。断开的绑定会话需重新启动，旧授权不可继续使用。 |
 
 保护会话只在胶囊显示绑定窗口和操作状态。审计文件 `%LOCALAPPDATA%\WinPilot\audit.jsonl` 记录事件标识、Agent 名、目标进程与句柄、路径、结果和耗时。请用不敏感的 Agent 名。快照和工具回执可能含有目标窗口内容，调用端也应妥善处理。
+
+若从沙箱终端启动时出现 `hud_unavailable`，请在出错的执行环境核对 `WinPilot.Hud.v1` 和 `WinPilot.Broker.v2` 两条本机命名管道是否都可连接。宿主上的 HUD 正常运行也不能保证沙箱有访问权限。管道连通后还要完成注册、校验实例和绑定窗口。保留用户控制与沙箱限制，未完成这些检查时停止操作。
 
 ## English quick reference
 
@@ -94,3 +97,5 @@ Launch one stdio server per user-approved window with `winpilot mcp --background
 Use the snapshot and batch arguments above. The protected tools support observation, waiting, literal replacement or append for approved Edit providers and Invoke for approved Buttons. No foreground fallback, physical input, clipboard writes or desktop capture is available. The tested controls are WPF TextBox and Button, WinForms Button and native Win32 EDIT. Win32 BUTTON is refused for focus risk. WinForms TextBox writes are refused because one setter triggered two TextChanged callbacks in a .NET 9 application. Applications can still activate themselves.
 
 Separate applications can write concurrently. A shared PID or executable name serializes writes. The 3-second grant covers the entire batch. Assign a single writer for a shared document across different apps. Stop on interference or an uncertain result. Read `delivery`, `verification`, `mayHaveApplied` and `foregroundImpact` independently. Observe before deciding what remains. Never replay a possibly delivered action. Respect pauses and stops. Rebind only with user approval after losing a window or a Broker connection.
+
+During an unrelated foreground switch the client briefly resamples inconsistent foreground readings. It rechecks the original grant before dispatch. If `foreground_unknown` persists, wait for a stable desktop and observe again. A sandboxed host reporting `hud_unavailable` must be able to reach both local pipes, `WinPilot.Hud.v1` and `WinPilot.Broker.v2`, and pass registration and binding checks.

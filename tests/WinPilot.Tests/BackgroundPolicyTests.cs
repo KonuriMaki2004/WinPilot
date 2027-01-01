@@ -11,6 +11,21 @@ internal static class BackgroundPolicyTests
 {
     public static void RunAll(Action<string, Action> run, Action<bool, string> assert)
     {
+        run("BG20: an unresolved foreground cannot leave the HUD claiming the writer is ready", () =>
+        {
+            using var env = new BrokerScenario();
+            var sid = env.Open(A);
+            var lease = env.Send(sid, A, "acquire_background");
+            var response = env.Broker.BackgroundCommand(sid, new BrokerRequest
+            {
+                Type = "release_background", SessionId = sid, BrokerInstanceId = env.Broker.InstanceId,
+                BackgroundTarget = A, LeaseId = lease.LeaseId, BackgroundEpoch = lease.BackgroundEpoch,
+                ModeLabel = "foreground_unknown"
+            });
+            assert(response.Ok && env.Broker.BuildStatusSnapshot().Sessions?.Single().BackgroundState == "needs_observation",
+                "The agent must observe again before continuing.");
+        });
+
         run("BG16: even an empty append must verify the exact original content", () =>
         {
             assert(TypeVerification.EvaluateValueReadback("before", "after", "", "append") ==

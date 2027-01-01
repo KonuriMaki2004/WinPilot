@@ -12,8 +12,11 @@ namespace WinPilot.Core.Automation;
 /// AutomationElement is an identity hint, never the provider used to mutate.
 /// A null result means no pattern was issued and the ordinary router may continue.
 /// </summary>
-internal sealed class BackgroundUia(nint hwnd, string action, Func<string?>? check)
+internal sealed class BackgroundUia(nint hwnd, string action, BackgroundUia.WriteGuard check)
 {
+    // Called on the same MTA. Only re-read provider state if a foreground
+    // transition caused the guard to wait after resolving the UIA pattern.
+    internal delegate string? WriteGuard(Func<bool>? stillCurrent);
     [ThreadStatic] private static IAutomation2? _client;
     private sealed record Origin(nint Hwnd);
     private static readonly ConditionalWeakTable<AutomationElement, Origin> NativeFirst = new();
@@ -89,7 +92,7 @@ internal sealed class BackgroundUia(nint hwnd, string action, Func<string?>? che
         catch { return "stale_element"; }
     }
 
-    internal static ActionResult? Activate(nint hwnd, AutomationElement reference, Func<string?>? check, bool buttonOnly = false)
+    internal static ActionResult? Activate(nint hwnd, AutomationElement reference, WriteGuard check, bool buttonOnly = false)
         => new BackgroundUia(hwnd, "click", check).Run(reference, (call, element) =>
         {
             if (ProviderError(reference, "click", buttonOnly) is string error) return call.Block(error);
@@ -97,7 +100,7 @@ internal sealed class BackgroundUia(nint hwnd, string action, Func<string?>? che
                 return call.Block("pattern_not_allowed");
 
             if (element.GetCurrentPattern(InvokePattern.Pattern.Id) is IInvoke button)
-                return call.Send("InvokePattern", button.Invoke);
+                return call.Send("InvokePattern", button.Invoke, () => element.CurrentIsEnabled != 0);
             if (buttonOnly) return call.Block("pattern_not_allowed");
             if (element.GetCurrentPattern(TogglePattern.Pattern.Id) is IToggle toggle)
                 return call.Send("TogglePattern", toggle.Toggle);
@@ -110,7 +113,7 @@ internal sealed class BackgroundUia(nint hwnd, string action, Func<string?>? che
         });
 
     internal static ActionResult? SetValue(nint hwnd, AutomationElement reference, string text, string mode,
-        Func<string?>? check, bool editOnly = false)
+        WriteGuard check, bool editOnly = false)
         => new BackgroundUia(hwnd, "type", check).Run(reference, (call, element) =>
         {
             if (ProviderError(reference, "type", editOnly) is string error) return call.Block(error);
@@ -122,7 +125,8 @@ internal sealed class BackgroundUia(nint hwnd, string action, Func<string?>? che
             string before = value.CurrentValue;
             if (before == null) return call.Block("uia_read_unavailable");
             string next = mode == "replace" ? text : before + text;
-            var result = call.Send("ValuePattern", () => value.SetValue(next));
+            var result = call.Send("ValuePattern", () => value.SetValue(next),
+                () => element.CurrentIsEnabled != 0 && value.CurrentIsReadOnly == 0 && value.CurrentValue == before);
             if (!result.Success) return result;
 
             var probe = TypeVerification.ProbeUiaValueStaged(() => value.CurrentValue, before, text, mode);
@@ -149,7 +153,7 @@ internal sealed class BackgroundUia(nint hwnd, string action, Func<string?>? che
 
     internal static ActionResult? Scroll(nint hwnd, AutomationElement reference, string direction, int steps,
         Func<string?>? check)
-        => new BackgroundUia(hwnd, "scroll", check).Run(reference, (call, element) =>
+        => new BackgroundUia(hwnd, "scroll", _ => check?.Invoke()).Run(reference, (call, element) =>
         {
             if (element.GetCurrentPattern(ScrollPattern.Pattern.Id) is not IScroll scroll) return null;
             var horizontal = direction switch
@@ -215,9 +219,9 @@ internal sealed class BackgroundUia(nint hwnd, string action, Func<string?>? che
         }).GetAwaiter().GetResult();
     }
 
-    private ActionResult Send(string pattern, Action send)
+    private ActionResult Send(string pattern, Action send, Func<bool>? stillCurrent = null)
     {
-        if (check?.Invoke() is string reason) return Block(reason);
+        if (check(stillCurrent) is string reason) return Block(reason);
         _attempted = pattern;
         send();
         return new ActionResult

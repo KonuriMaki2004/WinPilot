@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using WinPilot.Core.Broker;
 using WinPilot.Core.Models;
 using WinPilot.Core.Native;
@@ -85,12 +86,10 @@ public sealed partial class PilotSession : IDisposable
         return response;
     }
 
-    private string? CheckProtection(string? selector, out WindowActivity activity, bool checkHud = true)
+    private string? CheckBoundAuthority(bool checkHud = true)
     {
-        activity = default;
         var bound = _protection!;
         var id = bound.Target;
-        if (!BoundSelector(selector)) return "target_conflict";
         if (checkHud && TryGetGuardFailure("background", out var failure, out _, out _, bound.BrokerId))
             return failure.ErrorCode ?? "hud_unavailable";
         if (!Hud.Enabled || Hud.SessionId != bound.SessionId || Hud.BrokerInstanceId != bound.BrokerId)
@@ -99,8 +98,52 @@ public sealed partial class PilotSession : IDisposable
             return "window_identity_changed";
         var win = Windows.BuildWindowInfo(id.Hwnd);
         if (win == null || win.ProcessId != id.ProcessId) return "window_identity_changed";
-        if (win.IsMinimized) return "window_minimized";
-        activity = bound.Observer.Read();
+        return win.IsMinimized ? "window_minimized" : null;
+    }
+
+    // Sample only. Never repeat an action, reactivate a window, or infer safety
+    // from a previous foreground. The fast path does not sleep or contact the HUD.
+    private WindowActivity ReadActivity(out bool waited)
+    {
+        var observer = _protection!.Observer;
+        var first = observer.Read();
+        waited = first.Block == "foreground_unknown";
+        if (!waited) return first;
+
+        WindowActivity Resample()
+        {
+            var sample = observer.Read();
+            if (sample.Visits != first.Visits && sample.Block is null or "foreground_unknown")
+                return sample with { Block = sample.LastInterruption ?? "foreground_changed" };
+            return sample;
+        }
+
+        long start = Stopwatch.GetTimestamp();
+        for (int delay = 4; delay <= 16; delay += 4)
+        {
+            Thread.Sleep(delay);
+            var next = Resample();
+            if (next.Block is not (null or "foreground_unknown")) return next;
+            if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= 80) break;
+            if (next.Block != null) continue;
+
+            if (CheckBoundAuthority() is string lost) return next with { Block = lost };
+            // A visit can occur during the authority RPC itself.
+            var final = Resample();
+            if (final.Block != "foreground_unknown") return final;
+            break;
+        }
+        // Even a later healthy call must observe the target again before writing.
+        Interlocked.Increment(ref _observationEpoch);
+        return first;
+    }
+
+    private string? CheckProtection(string? selector, out WindowActivity activity, bool checkHud = true)
+    {
+        activity = default;
+        if (!BoundSelector(selector)) return "target_conflict";
+        if (CheckBoundAuthority(checkHud) is string lost) return lost;
+        activity = ReadActivity(out _);
         return activity.Block;
     }
 
@@ -121,6 +164,7 @@ public sealed partial class PilotSession : IDisposable
             string state = code switch
             {
                 "window_identity_changed" or "window_closed" => "target_closed",
+                "foreground_unknown" => "needs_observation",
                 "target_busy" or "target_in_use" or "target_dialog" or "window_minimized" or "needs_observation" => code,
                 _ => "denied"
             };
@@ -144,7 +188,7 @@ public sealed partial class PilotSession : IDisposable
     private CaptureFrame CaptureBound(nint hwnd, CaptureRequestOptions options)
     {
         if (_protection == null) return Capture.CaptureWindow(hwnd, options);
-        if (hwnd != _protection.Target.Hwnd || _protection.Observer.Read().Block != null)
+        if (hwnd != _protection.Target.Hwnd || ReadActivity(out _).Block != null)
             throw new InvalidOperationException("Target is no longer available.");
         var frame = Capture.CaptureWindow(hwnd, options with { WindowOnly = true });
         if (frame.Method is not ("printwindow" or "wgc")) throw new InvalidOperationException("Unscoped frame.");

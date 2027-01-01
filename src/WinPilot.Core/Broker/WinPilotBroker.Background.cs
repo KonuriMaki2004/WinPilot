@@ -192,6 +192,7 @@ public sealed partial class WinPilotBroker
         "uia_delivery_unknown" or "uia_value_rejected" or "expectation_unknown" => "delivery_unknown",
         "window_identity_changed" or "window_closed" => "target_closed",
         "lease_invalidated" => "lease_expired",
+        "foreground_unknown" => "needs_observation",
         "observing" or "target_busy" or "target_in_use" or "target_dialog" or "lease_expired" or
         "foreground_changed" or "window_minimized" or "needs_observation" or "denied" or
         "uia_invoke" or "uia_value" or "target_closed" or "delivery_unknown" => state,
