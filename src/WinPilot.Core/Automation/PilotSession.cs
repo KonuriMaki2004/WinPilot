@@ -737,7 +737,9 @@ public sealed class PilotSession
             return blocked;
         }
 
-        if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err))
+        bool requiresSnapshot = !string.IsNullOrWhiteSpace(refId) ||
+            (x.HasValue && y.HasValue && !string.Equals(coordSpace, "screen", StringComparison.OrdinalIgnoreCase));
+        if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err, requiresSnapshot))
             return Fail("click", err!.Value.code, err.Value.message);
 
         IntPtr targetHwnd = binding?.Hwnd ?? IntPtr.Zero;
@@ -821,7 +823,9 @@ public sealed class PilotSession
             return blocked;
         }
 
-        if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err))
+        bool requiresSnapshot = !string.IsNullOrWhiteSpace(refId) ||
+            (x.HasValue && y.HasValue && !string.Equals(coordSpace, "screen", StringComparison.OrdinalIgnoreCase));
+        if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err, requiresSnapshot))
             return Fail("type", err!.Value.code, err.Value.message);
 
         IntPtr targetHwnd = binding?.Hwnd ?? IntPtr.Zero;
@@ -934,7 +938,9 @@ public sealed class PilotSession
             return blocked;
         }
 
-        if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err))
+        bool requiresSnapshot = !string.IsNullOrWhiteSpace(refId) ||
+            (x.HasValue && y.HasValue && !string.Equals(coordSpace, "screen", StringComparison.OrdinalIgnoreCase));
+        if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err, requiresSnapshot))
             return Fail("scroll", err!.Value.code, err.Value.message);
 
         IntPtr targetHwnd = binding?.Hwnd ?? IntPtr.Zero;
@@ -1004,7 +1010,8 @@ public sealed class PilotSession
             return blocked;
         }
 
-        if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err))
+        bool requiresSnapshot = !string.Equals(coordSpace, "screen", StringComparison.OrdinalIgnoreCase);
+        if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err, requiresSnapshot))
             return Fail("drag", err!.Value.code, err.Value.message);
 
         IntPtr targetHwnd = binding?.Hwnd ?? IntPtr.Zero;
@@ -1143,7 +1150,11 @@ public sealed class PilotSession
         }
 
         // 2. Pin ONE authoritative TargetBinding for ALL steps AND final snapshotAfter!
-        if (!TryResolveTargetContext(snapshotId, window, pinnedBinding: null, out var pinnedBinding, out _, out _, out _, out var bindErr))
+        bool batchRequiresSnapshot = steps.Any(s =>
+            !string.IsNullOrWhiteSpace(s.RefId) ||
+            (s.Action.ToLowerInvariant() is "click" or "type" or "scroll" or "drag" &&
+             (s.X.HasValue || s.Y.HasValue || s.ToX.HasValue || s.ToY.HasValue)));
+        if (!TryResolveTargetContext(snapshotId, window, pinnedBinding: null, out var pinnedBinding, out _, out _, out _, out var bindErr, batchRequiresSnapshot))
         {
             batch.Success = false;
             batch.ErrorCode = bindErr!.Value.code;
@@ -1544,6 +1555,9 @@ public sealed class PilotSession
         return new RectBox(x, y, w, h);
     }
 
+    private static bool IsSameTarget(TargetBinding? a, TargetBinding? b)
+        => a != null && b != null && a.Hwnd == b.Hwnd && a.ProcessId == b.ProcessId;
+
     private bool TryResolveTargetContext(
         string? snapshotId,
         string? window,
@@ -1552,7 +1566,8 @@ public sealed class PilotSession
         out SnapshotCacheEntry? ctx,
         out int deltaX,
         out int deltaY,
-        out (string code, string message)? error)
+        out (string code, string message)? error,
+        bool requiresSnapshotContext = false)
     {
         binding = null;
         ctx = null;
@@ -1586,11 +1601,11 @@ public sealed class PilotSession
             explicitBinding = resolvedWin.ToBinding();
         }
 
-        // 3. Reject conflicting snapshotId vs explicit window selector
-        if (ctx?.Binding != null && explicitBinding != null && ctx.Binding.Hwnd != explicitBinding.Hwnd)
+        // 3. Reject conflicting snapshotId vs explicit window selector (match BOTH HWND and PID)
+        if (ctx?.Binding != null && explicitBinding != null && !IsSameTarget(ctx.Binding, explicitBinding))
         {
             error = ("target_conflict",
-                $"Snapshot '{snapshotId}' belongs to window {ctx.Binding.HwndHex} ({ctx.Binding.Title}), which conflicts with explicit window '{window}' ({explicitBinding.HwndHex}).");
+                $"Snapshot '{snapshotId}' belongs to window {ctx.Binding.HwndHex} (PID {ctx.Binding.ProcessId}, {ctx.Binding.Title}), which conflicts with explicit window '{window}' ({explicitBinding.HwndHex}, PID {explicitBinding.ProcessId}).");
             return false;
         }
 
@@ -1598,7 +1613,7 @@ public sealed class PilotSession
         if (pinnedBinding != null)
         {
             binding = pinnedBinding;
-            if (ctx == null && _latestEntry?.Binding?.Hwnd == pinnedBinding.Hwnd)
+            if (ctx == null && IsSameTarget(_latestEntry?.Binding, pinnedBinding))
                 ctx = _latestEntry;
         }
         else if (ctx?.Binding != null)
@@ -1608,7 +1623,7 @@ public sealed class PilotSession
         else if (explicitBinding != null)
         {
             binding = explicitBinding;
-            if (_latestEntry?.Binding?.Hwnd == explicitBinding.Hwnd)
+            if (IsSameTarget(_latestEntry?.Binding, explicitBinding))
                 ctx = _latestEntry;
         }
         else if (!hasSnapId)
@@ -1628,20 +1643,31 @@ public sealed class PilotSession
         // 5. Verify bound HWND is still alive AND still belongs to the same ProcessId
         if (!Windows.IsWindowAlive(binding.Hwnd, binding.ProcessId))
         {
-            if (hasSnapId || hasExplicitWin || pinnedBinding != null)
+            if (hasSnapId || hasExplicitWin || pinnedBinding != null || requiresSnapshotContext)
             {
-                error = ("window_closed", $"Target window {binding.HwndHex} ({binding.Title}) has been closed or its handle was recycled. Take a fresh snapshot.");
+                var closed = binding;
+                ctx = null;
+                binding = null;
+                error = ("window_closed", $"Target window {closed.HwndHex} ({closed.Title}) has been closed or its handle was recycled. Take a fresh snapshot.");
                 return false;
             }
+            // Non-snapshot-dependent fallback: clear stale snapshot ctx so old window's elements are NEVER paired with the new foreground window!
+            ctx = null;
             binding = Windows.GetForegroundWindowInfo()?.ToBinding();
             return true;
         }
 
-        // 6. Move compensation & resize drift guard when acting against a cached snapshot of this window
-        if (ctx != null && ctx.Binding?.Hwnd == binding.Hwnd && ctx.Snapshot.TargetWindowBoundsAtCapture is RectBox oldBounds)
+        // Ensure any reused snapshot ctx strictly matches the resolved target's HWND + PID
+        if (ctx?.Binding != null && !IsSameTarget(ctx.Binding, binding))
+        {
+            ctx = null;
+        }
+
+        // 6. Move compensation & resize drift guard when acting against a cached snapshot of this window (HWND + PID match)
+        if (ctx != null && IsSameTarget(ctx.Binding, binding) && ctx.Snapshot.TargetWindowBoundsAtCapture is RectBox oldBounds)
         {
             var curInfo = Windows.BuildWindowInfo(binding.Hwnd);
-            if (curInfo != null && curInfo.Bounds.Width > 0 && curInfo.Bounds.Height > 0)
+            if (curInfo != null && curInfo.ProcessId == binding.ProcessId && curInfo.Bounds.Width > 0 && curInfo.Bounds.Height > 0)
             {
                 int dw = Math.Abs(curInfo.Bounds.Width - oldBounds.Width);
                 int dh = Math.Abs(curInfo.Bounds.Height - oldBounds.Height);

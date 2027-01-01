@@ -416,6 +416,89 @@ internal static class OfflineRoutingTests
             assert(!recycled.Success && recycled.ErrorCode == "window_closed", $"Expected window_closed on PID recycle, got {recycled.ErrorCode}");
         });
 
+        await runAsync("Offline P0: Omitted snapshotId with refId=o1 rejects closed A and recycled HWND+PID with zero dispatch while preserving normal move compensation", async () =>
+        {
+            // Helper to seed a snapshot on Window A containing OCR element o1
+            static async Task<(PilotSession session, FakeWindowBackend wins, FakeCaptureBackend cap, FakeUiaBackend uia, FakeInputBackend input, FakeHudBackend hud, SnapshotResult snapA)> SetupWithO1()
+            {
+                var (s, w, c, u, i, h) = CreateHarness();
+                u.ByWindow[new IntPtr(0x1001)].Add(new UiElementInfo
+                {
+                    RefId = "o1",
+                    Source = "ocr",
+                    ControlType = "Text",
+                    Name = "Confirm A",
+                    BoundsScreen = new RectBox(150, 120, 60, 20),
+                    BoundsLocal = new RectBox(150, 120, 60, 20),
+                    IsInteractive = true
+                });
+                var snap = await s.SnapshotAsync(new SnapshotOptions { Window = "AppA", IncludeScreenshot = false, IncludeOcr = "never" });
+                return (s, w, c, u, i, h, snap);
+            }
+
+            // 1. Normal window move (same HWND + same PID): click & type with omitted snapshotId compensate deltaX/deltaY cleanly
+            {
+                var (s, w, _, _, i, _, snapA) = await SetupWithO1();
+                assert(snapA.Success && snapA.Elements.Any(e => e.RefId == "o1"), "Snapshot A must contain o1");
+                w.Windows[new IntPtr(0x1001)].Bounds = new RectBox(40, 25, 800, 600);
+                var movedClick = s.Click(refId: "o1");
+                assert(movedClick.Success && i.Calls.Contains("click:0x00001001:220,155:left"),
+                    $"Expected moved click at 180+40,130+25=220,155, got ok={movedClick.Success}, calls={string.Join(",", i.Calls)}");
+                var movedType = s.TypeText("ok", refId: "o1");
+                assert(movedType.Success && i.Calls.Contains("type:0x00001001:ok"),
+                    $"Expected moved type to succeed on A, got ok={movedType.Success}");
+            }
+
+            // 2. Window A closed -> B becomes foreground -> omit snapshotId & pass refId=o1 -> MUST reject with window_closed, ZERO dispatches!
+            {
+                var (s, w, _, _, i, _, _) = await SetupWithO1();
+                w.Windows.Remove(new IntPtr(0x1001));
+                w.SetForeground(new IntPtr(0x2002));
+                i.Calls.Clear();
+
+                var cRes = s.Click(refId: "o1");
+                var tRes = s.TypeText("secret", refId: "o1");
+                var bRes = await s.ExecuteBatchAsync([new BatchStep { Action = "click", RefId = "o1", DelayAfterMs = 0 }], snapshotAfter: false);
+                assert(!cRes.Success && cRes.ErrorCode == "window_closed", $"Closed A click(refId=o1) must fail window_closed, got {cRes.Success}/{cRes.ErrorCode}");
+                assert(!tRes.Success && tRes.ErrorCode == "window_closed", $"Closed A type(refId=o1) must fail window_closed, got {tRes.Success}/{tRes.ErrorCode}");
+                assert(!bRes.Success && bRes.ErrorCode == "window_closed", $"Closed A batch(refId=o1) must fail window_closed, got {bRes.Success}/{bRes.ErrorCode}");
+                assert(i.Calls.Count == 0, $"Zero dispatches allowed when A closed, got {string.Join(",", i.Calls)}");
+            }
+
+            // 3. Same HWND 0x1001 recycled with new PID 999 -> omit snapshotId & pass refId=o1 (and explicit window 0x1001!) -> ZERO dispatches!
+            {
+                var (s, w, _, _, i, _, _) = await SetupWithO1();
+                w.Windows[new IntPtr(0x1001)].ProcessId = 999;
+                w.SetForeground(new IntPtr(0x1001));
+                i.Calls.Clear();
+
+                var cRes = s.Click(refId: "o1");
+                var tRes = s.TypeText("secret", refId: "o1");
+                var explicitRecycled = s.Click(refId: "o1", window: "0x00001001");
+                assert(!cRes.Success && cRes.ErrorCode == "window_closed", $"Recycled PID click(refId=o1) must fail window_closed, got {cRes.Success}/{cRes.ErrorCode}");
+                assert(!tRes.Success && tRes.ErrorCode == "window_closed", $"Recycled PID type(refId=o1) must fail window_closed, got {tRes.Success}/{tRes.ErrorCode}");
+                assert(!explicitRecycled.Success && explicitRecycled.ErrorCode == "ref_not_found", $"Explicit recycled HWND must NOT reuse old ctx, got {explicitRecycled.Success}/{explicitRecycled.ErrorCode}");
+                assert(i.Calls.Count == 0, $"Zero dispatches allowed on recycled PID, got {string.Join(",", i.Calls)}");
+            }
+
+            // 4. CLI cache round-trip: SaveCliCache -> fresh PilotSession.LoadCliCache -> close A -> B foreground -> click/type(refId=o1) -> ZERO dispatches!
+            {
+                var (s1, w, c, u, _, h, _) = await SetupWithO1();
+                s1.SaveCliCache();
+                w.Windows.Remove(new IntPtr(0x1001));
+                w.SetForeground(new IntPtr(0x2002));
+                var freshInput = new FakeInputBackend();
+                var s2 = new PilotSession(w, c, u, freshInput, h);
+                s2.LoadCliCache();
+
+                var cliClick = s2.Click(refId: "o1");
+                var cliType = s2.TypeText("cli_secret", refId: "o1");
+                assert(!cliClick.Success && cliClick.ErrorCode == "window_closed", $"CLI cache closed A click must fail window_closed, got {cliClick.Success}/{cliClick.ErrorCode}");
+                assert(!cliType.Success && cliType.ErrorCode == "window_closed", $"CLI cache closed A type must fail window_closed, got {cliType.Success}/{cliType.ErrorCode}");
+                assert(freshInput.Calls.Count == 0, $"CLI cache closed A must dispatch 0 actions, got {string.Join(",", freshInput.Calls)}");
+            }
+        });
+
         run("Strict HUD pipe parser rejects EOF, empty lines, empty JSON, and Ok=false", () =>
         {
             assert(HudClient.ParseStrictHudResponse(null) == null, "EOF null must fail-closed");
