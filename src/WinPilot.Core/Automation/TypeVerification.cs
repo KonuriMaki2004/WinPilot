@@ -75,7 +75,8 @@ public static class TypeVerification
         string mode = string.IsNullOrWhiteSpace(textMode) ? "insert" : textMode.Trim().ToLowerInvariant();
 
         if (typed.Length == 0)
-            return mode == "replace" ? (after.Length == 0 ? ValueReadbackVerdict.Matched : ValueReadbackVerdict.PartiallyChanged) : ValueReadbackVerdict.Matched;
+            return after == (mode == "replace" ? "" : before)
+                ? ValueReadbackVerdict.Matched : ValueReadbackVerdict.PartiallyChanged;
 
         switch (mode)
         {

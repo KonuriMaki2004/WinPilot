@@ -195,71 +195,71 @@ public partial class StatusPillWindow : Window
         }
     }
 
+    private readonly Dictionary<string, (Border Box, Ellipse Dot, TextBlock Label, Button Toggle)> _chips = new();
+
+    private static string BackgroundLabel(AgentSessionSummary session, UiStrings ui)
+    {
+        if (session.Paused) return ui.BadgePaused;
+        return ui.Protection.ForState(session.BackgroundState);
+    }
+
     private void UpdateMultiAgentStrip(IReadOnlyList<AgentSessionSummary>? sessions, UiStrings ui)
     {
-        AgentSessionsPanel.Children.Clear();
-        if (sessions == null || sessions.Count < 2)
+        var shown = sessions?.Where(s => sessions.Count > 1 || s.ProtectedWindow != null).ToArray() ?? [];
+        AgentSessionsPanel.Visibility = shown.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        // Never replace a user's pause button between mouse-down and mouse-up.
+        foreach (var old in _chips.Keys.Where(key => !shown.Any(s => s.SessionId == key)).ToList())
         {
-            AgentSessionsPanel.Visibility = Visibility.Collapsed;
-            return;
+            AgentSessionsPanel.Children.Remove(_chips[old].Box);
+            _chips.Remove(old);
         }
-
-        AgentSessionsPanel.Visibility = Visibility.Visible;
-        foreach (var sess in sessions.Take(4))
+        foreach (var sess in shown)
         {
-            bool dragon = sess.CursorTheme == "dragon";
-            Color accent = sess.Paused
-                ? Color.FromRgb(251, 191, 36)
-                : (dragon ? Color.FromRgb(141, 222, 255) : Color.FromRgb(167, 139, 250));
-
-            var chipPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            chipPanel.Children.Add(new Ellipse
-            {
-                Width = 6,
-                Height = 6,
-                Margin = new Thickness(0, 0, 5, 0),
-                Fill = new SolidColorBrush(accent)
-            });
-
-            string suffix = sess.HoldsLease ? " ●" : (sess.Paused ? $" ({ui.BadgePaused})" : "");
-            chipPanel.Children.Add(new TextBlock
-            {
-                Text = $"{sess.AgentName}{suffix}",
-                Foreground = new SolidColorBrush(Color.FromRgb(226, 232, 240)),
-                FontSize = 10,
-                FontWeight = sess.HoldsLease ? FontWeights.SemiBold : FontWeights.Normal,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 6, 0)
-            });
-
             string sid = sess.SessionId;
-            var toggleBtn = new Button
+            if (!_chips.TryGetValue(sid, out var chip))
             {
-                Content = sess.Paused ? ui.BtnResume : ui.BtnPause,
-                FontSize = 9.5,
-                Padding = new Thickness(5, 1, 5, 1),
-                Foreground = new SolidColorBrush(Color.FromRgb(226, 232, 240)),
-                Background = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(65, 255, 255, 255)),
-                BorderThickness = new Thickness(0.8),
-                Cursor = Cursors.Hand,
-                Focusable = false
-            };
-            toggleBtn.Click += (_, _) => AgentPauseToggled?.Invoke(sid);
-            chipPanel.Children.Add(toggleBtn);
-
-            var chipBorder = new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(7, 2, 5, 2),
-                Margin = new Thickness(0, 0, 6, 0),
-                Background = new SolidColorBrush(sess.HoldsLease ? Color.FromArgb(55, accent.R, accent.G, accent.B) : Color.FromArgb(26, 255, 255, 255)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(sess.HoldsLease ? (byte)150 : (byte)65, accent.R, accent.G, accent.B)),
-                BorderThickness = new Thickness(1),
-                Child = chipPanel
-            };
-
-            AgentSessionsPanel.Children.Add(chipBorder);
+                var panel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                var dot = new Ellipse { Width = 6, Height = 6, Margin = new Thickness(0, 0, 5, 0) };
+                var label = new TextBlock
+                {
+                    FontSize = 11, TextTrimming = TextTrimming.CharacterEllipsis,
+                    Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center,
+                    Foreground = new SolidColorBrush(Color.FromRgb(226, 232, 240))
+                };
+                var toggle = new Button
+                {
+                    Padding = new Thickness(6, 2, 6, 2), FontSize = 10, Cursor = Cursors.Hand, Focusable = false,
+                    Foreground = new SolidColorBrush(Color.FromRgb(226, 232, 240)),
+                    Background = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)),
+                    BorderBrush = new SolidColorBrush(Color.FromArgb(65, 255, 255, 255)),
+                    BorderThickness = new Thickness(0.8)
+                };
+                System.Windows.Automation.AutomationProperties.SetAutomationId(toggle, "AgentPause_" + sid);
+                toggle.Click += (_, _) => AgentPauseToggled?.Invoke(sid);
+                panel.Children.Add(dot);
+                panel.Children.Add(label);
+                panel.Children.Add(toggle);
+                var box = new Border
+                {
+                    Child = panel, CornerRadius = new CornerRadius(10), Padding = new Thickness(7, 2, 5, 2),
+                    Margin = new Thickness(0, 0, 6, 3), BorderThickness = new Thickness(1)
+                };
+                _chips[sid] = chip = (box, dot, label, toggle);
+                AgentSessionsPanel.Children.Add(box);
+            }
+            var accent = sess.Paused ? Color.FromRgb(251, 191, 36)
+                : sess.CursorTheme == "dragon" ? Color.FromRgb(141, 222, 255) : Color.FromRgb(167, 139, 250);
+            string name = sess.AgentName.Length > 12 ? sess.AgentName[..11] + "…" : sess.AgentName;
+            chip.Label.Width = sess.ProtectedWindow == null ? 110 : 223;
+            chip.Label.Text = sess.ProtectedWindow == null
+                ? name + (sess.HoldsLease ? " ●" : sess.Paused ? $" ({ui.BadgePaused})" : "")
+                : $"{name} · {sess.ProtectedWindow} · {BackgroundLabel(sess, ui)}";
+            chip.Label.ToolTip = chip.Label.Text;
+            chip.Toggle.Content = sess.Paused ? ui.BtnResume : ui.BtnPause;
+            System.Windows.Automation.AutomationProperties.SetName(chip.Toggle, $"{chip.Toggle.Content} · {chip.Label.Text}");
+            chip.Dot.Fill = new SolidColorBrush(accent);
+            chip.Box.Background = new SolidColorBrush(Color.FromArgb(sess.HoldsLease ? (byte)55 : (byte)26, accent.R, accent.G, accent.B));
+            chip.Box.BorderBrush = new SolidColorBrush(Color.FromArgb(sess.HoldsLease ? (byte)150 : (byte)65, accent.R, accent.G, accent.B));
         }
     }
 

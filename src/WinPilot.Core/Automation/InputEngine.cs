@@ -10,9 +10,9 @@ using WinPilot.Core.Native;
 namespace WinPilot.Core.Automation;
 
 /// <summary>
-/// Dual-cursor independent Windows input engine (v0.3.0):
-/// - Tier 1 (Background Independent): UIA Patterns (with staged ValuePattern readback verification &
-///   capability cache) + Child-HWND PostMessage without moving user's physical cursor or stealing focus.
+/// Ordinary Windows input routes. Protected sessions bypass this router.
+/// - Tier 1: UIA patterns and child-HWND messages avoid physical cursor movement.
+///   Target applications can still activate their own windows.
 /// - Tier 2 (Atomic Micro-Takeover): Delegates to authoritative WinPilotBroker when connected (ensuring
 ///   serialized multi-agent execution, lease-epoch checks, and single hook ownership), enforces exact
 ///   owner-chain focus verification (A06), tags all SendInput events with Broker InputTag, checks
@@ -99,23 +99,18 @@ public sealed class InputEngine : IInputBackend
 
         _hud.NotifyClickVisual(desc, strictBg ? "background" : mode, screenX, screenY, btn, highlightRect, mon.Bounds, mon.DpiScale);
 
+        using var writer = new OrdinaryBackgroundWriter(_hud, targetHwnd, "click", fgCtx?.BrokerToken, fgCtx?.MidActionAbortCheck);
         // Tier 1A: Pure background UIA semantic pattern (left click only, zero physical cursor movement)
         if (!forceFg && btn == "left" && uiaElement != null)
         {
-            if (TryUiaActivate(uiaElement, out string patternUsed))
+            var activation = BackgroundUia.Activate(targetHwnd, uiaElement, writer.Check);
+            if (activation != null)
             {
-                return new ActionResult
-                {
-                    Success = true,
-                    Action = "click",
-                    Delivery = $"background_uia:{patternUsed}",
-                    Message = $"Activated element via UIA {patternUsed} without moving your mouse.",
-                    TargetHwndHex = FormatHwndOrNull(targetHwnd),
-                    TargetScreenX = screenX,
-                    TargetScreenY = screenY,
-                    HighlightRectScreen = highlightRect,
-                    ElapsedMs = sw.ElapsedMilliseconds
-                };
+                activation.TargetScreenX = screenX;
+                activation.TargetScreenY = screenY;
+                activation.HighlightRectScreen = highlightRect;
+                activation.ElapsedMs = sw.ElapsedMilliseconds;
+                return activation;
             }
         }
 
@@ -126,7 +121,8 @@ public sealed class InputEngine : IInputBackend
 
         if (!forceFg && targetHwnd != IntPtr.Zero && (strictBg || appSupportsPostClick))
         {
-            if (TryBackgroundPostClick(targetHwnd, screenX, screenY, btn))
+            if (writer.Check() is string denied) return writer.Denied(denied);
+            if (TryBackgroundPostClick(targetHwnd, screenX, screenY, btn, writer, out string? postError))
             {
                 return new ActionResult
                 {
@@ -141,6 +137,7 @@ public sealed class InputEngine : IInputBackend
                     ElapsedMs = sw.ElapsedMilliseconds
                 };
             }
+            if (postError != null) return writer.Denied(postError);
         }
 
         if (strictBg)
@@ -160,6 +157,7 @@ public sealed class InputEngine : IInputBackend
         }
 
         // Tier 2: Delegate foreground click through authoritative Broker when connected
+        writer.Dispose();
         if (!_isBrokerExecutor && TryDispatchForegroundViaBroker(
             targetHwnd,
             "click",
@@ -340,6 +338,7 @@ public sealed class InputEngine : IInputBackend
             _hud.NotifyAction(WinPilotStrings.Current.FormatTypeText(Truncate(text, 20)), strictBg ? "background" : effectiveMode, mon.Bounds, mon.DpiScale);
         }
 
+        using var writer = new OrdinaryBackgroundWriter(_hud, targetHwnd, "type", typeOptions?.BrokerToken, typeOptions?.MidActionAbortCheck);
         // Tier 1A: Pure background UIA ValuePattern with staged readback verification (A01, A02) + capability cache
         string? controlCapKey = null;
         if (uiaElement != null)
@@ -358,78 +357,15 @@ public sealed class InputEngine : IInputBackend
         if (!forceFg && uiaElement != null && !effectivePressEnter && !skipUnreliableUiaValue)
         {
             string uiaWriteMode = effectiveClear ? "replace" : (textMode == "replace" ? "replace" : "append");
-            if (TryUiaSetValueWithBefore(uiaElement, text, uiaWriteMode == "replace", out string? beforeVal, out ValuePattern? vp))
+            var write = BackgroundUia.SetValue(targetHwnd, uiaElement, text, uiaWriteMode, writer.Check);
+            if (write != null)
             {
-                if (vp != null)
-                {
-                    // Staged readback at 15ms, 45ms, 100ms (A01: avoids double-typing on slow React/Electron commit!)
-                    var probe = TypeVerification.ProbeUiaValueStaged(
-                        () => vp.Current.Value,
-                        beforeVal,
-                        text,
-                        uiaWriteMode);
-
-                    if (probe.Verdict == ValueReadbackVerdict.Matched)
-                    {
-                        return new ActionResult
-                        {
-                            Success = true,
-                            Action = "type",
-                            Delivery = "background_uia:ValuePattern",
-                            Message = "Set field text via UIA ValuePattern and verified readback.",
-                            TargetHwndHex = FormatHwndOrNull(targetHwnd),
-                            HighlightRectScreen = targetRect,
-                            Verification = new VerificationResult
-                            {
-                                Status = "verified",
-                                Method = "uia_readback_staged",
-                                Detail = $"Matched after {probe.ProbesRun} probe(s) ({probe.TotalWaitMs}ms).",
-                                ElapsedMs = probe.TotalWaitMs
-                            },
-                            ElapsedMs = sw.ElapsedMilliseconds
-                        };
-                    }
-
-                    if (probe.Verdict == ValueReadbackVerdict.PartiallyChanged || probe.Verdict == ValueReadbackVerdict.Unreadable)
-                    {
-                        // Do NOT blind-fallback when value changed partially or became unreadable (prevents duplicate text!)
-                        return new ActionResult
-                        {
-                            Success = true,
-                            Action = "type",
-                            Delivery = "background_uia:ValuePattern",
-                            Message = "UIA ValuePattern wrote text, but readback was partial/unreadable; skipped fallback to prevent duplicate input.",
-                            TargetHwndHex = FormatHwndOrNull(targetHwnd),
-                            HighlightRectScreen = targetRect,
-                            Verification = new VerificationResult
-                            {
-                                Status = "unknown",
-                                Method = "uia_readback_staged",
-                                Detail = $"Verdict={probe.Verdict} after {probe.ProbesRun} probe(s).",
-                                ElapsedMs = probe.TotalWaitMs
-                            },
-                            ElapsedMs = sw.ElapsedMilliseconds
-                        };
-                    }
-
-                    // Confirmed Unchanged after 100ms -> control silently rejected ValuePattern!
-                    TypeVerification.RecordValuePatternRejected(controlCapKey);
-                    if (strictBg)
-                    {
-                        return new ActionResult
-                        {
-                            Success = false,
-                            Action = "type",
-                            Delivery = "blocked",
-                            ErrorCode = "uia_value_rejected",
-                            Retryable = false,
-                            Message = "Target control silently ignored UIA ValuePattern.SetValue (value unchanged after staged readback) and background-only lock is active.",
-                            TargetHwndHex = FormatHwndOrNull(targetHwnd),
-                            ElapsedMs = sw.ElapsedMilliseconds
-                        };
-                    }
-                    // Otherwise (auto mode): cleanly fall through to Tier 2 Unicode typing in this same call!
-                }
+                write.HighlightRectScreen = targetRect;
+                write.ElapsedMs = sw.ElapsedMilliseconds;
+                if (write.ErrorCode != "uia_value_rejected") return write;
+                TypeVerification.RecordValuePatternRejected(controlCapKey);
+                if (strictBg) return write;
+                // Preserve ordinary auto-mode recovery on a confirmed unchanged value only.
             }
         }
 
@@ -442,7 +378,8 @@ public sealed class InputEngine : IInputBackend
                 ? Win32.FindDeepestChildAtScreenPoint(targetHwnd, targetRect.Value.CenterX, targetRect.Value.CenterY)
                 : targetHwnd;
 
-            if (TryBackgroundPostText(child, text, effectivePressEnter))
+            if (writer.Check() is string denied) return writer.Denied(denied);
+            if (TryBackgroundPostText(child, text, effectivePressEnter, writer, out var postError))
             {
                 return new ActionResult
                 {
@@ -455,6 +392,7 @@ public sealed class InputEngine : IInputBackend
                     ElapsedMs = sw.ElapsedMilliseconds
                 };
             }
+            if (postError != null) return writer.Denied(postError);
         }
 
         if (strictBg)
@@ -472,6 +410,7 @@ public sealed class InputEngine : IInputBackend
         }
 
         // Tier 2: Foreground Unicode-safe typing with revocable authority checks (P0-1) + safe Shift+Enter newlines (A03)
+        writer.Dispose();
         var fgCtx = new ForegroundExecutionContext(
             BaselineUserInputEpoch: typeOptions?.BaselineUserInputEpoch,
             AbortOnUserInput: abortOnUser,
@@ -683,6 +622,8 @@ public sealed class InputEngine : IInputBackend
         {
             if (targetHwnd != IntPtr.Zero && !normalized.Contains('+') && TryParseVirtualKey(normalized, out ushort vk))
             {
+                using var writer = new OrdinaryBackgroundWriter(_hud, targetHwnd, "hotkey", fgCtx?.BrokerToken, fgCtx?.MidActionAbortCheck);
+                if (writer.Check() is string denied) return writer.Denied(denied);
                 bool okDown = Win32.PostMessage(targetHwnd, Win32.WM_KEYDOWN, new IntPtr(vk), IntPtr.Zero);
                 bool okUp = Win32.PostMessage(targetHwnd, Win32.WM_KEYUP, new IntPtr(vk), IntPtr.Zero);
                 if (okDown && okUp)
@@ -786,20 +727,18 @@ public sealed class InputEngine : IInputBackend
         var mon = DpiHelper.GetMonitorForPoint(screenX, screenY);
         _hud.NotifyCursorVisual(WinPilotStrings.Current.FormatScroll(dir), strictBg ? "background" : mode, screenX, screenY, null, mon.Bounds, mon.DpiScale);
 
+        using var writer = new OrdinaryBackgroundWriter(_hud, targetHwnd, "scroll", fgCtx?.BrokerToken, fgCtx?.MidActionAbortCheck);
         // Tier 1A: UIA ScrollPattern
-        if (uiaElement != null && TryUiaScroll(uiaElement, dir, steps))
+        if (uiaElement != null)
         {
-            return new ActionResult
+            var scroll = BackgroundUia.Scroll(targetHwnd, uiaElement, dir, steps, writer.Check);
+            if (scroll != null)
             {
-                Success = true,
-                Action = "scroll",
-                Delivery = "background_uia:ScrollPattern",
-                Message = $"Scrolled {dir} via UIA ScrollPattern without moving your mouse.",
-                TargetHwndHex = FormatHwndOrNull(targetHwnd),
-                TargetScreenX = screenX,
-                TargetScreenY = screenY,
-                ElapsedMs = sw.ElapsedMilliseconds
-            };
+                scroll.TargetScreenX = screenX;
+                scroll.TargetScreenY = screenY;
+                scroll.ElapsedMs = sw.ElapsedMilliseconds;
+                return scroll;
+            }
         }
 
         // Tier 1B: Direct background WM_MOUSEWHEEL / WM_MOUSEHWHEEL to child HWND
@@ -811,6 +750,7 @@ public sealed class InputEngine : IInputBackend
             IntPtr wParam = new((delta << 16) & unchecked((int)0xFFFF0000));
             IntPtr lParam = Win32.MakeLParam(screenX, screenY);
             uint msg = horiz ? Win32.WM_MOUSEHWHEEL : Win32.WM_MOUSEWHEEL;
+            if (writer.Check() is string denied) return writer.Denied(denied);
             if (Win32.PostMessage(child, msg, wParam, lParam))
             {
                 return new ActionResult
@@ -841,6 +781,7 @@ public sealed class InputEngine : IInputBackend
             };
         }
 
+        writer.Dispose();
         if (!_isBrokerExecutor && TryDispatchForegroundViaBroker(
             targetHwnd,
             "scroll",
@@ -1337,94 +1278,10 @@ public sealed class InputEngine : IInputBackend
 
     // --- Tier 1 Helpers ---
 
-    private static bool TryUiaActivate(AutomationElement el, out string patternUsed)
+    private static bool TryBackgroundPostClick(IntPtr rootHwnd, int screenX, int screenY, string button,
+        OrdinaryBackgroundWriter writer, out string? error)
     {
-        patternUsed = string.Empty;
-        try
-        {
-            if (el.TryGetCurrentPattern(InvokePattern.Pattern, out object? inv) && inv is InvokePattern ip)
-            {
-                ip.Invoke();
-                patternUsed = "InvokePattern";
-                return true;
-            }
-            if (el.TryGetCurrentPattern(TogglePattern.Pattern, out object? tog) && tog is TogglePattern tp)
-            {
-                tp.Toggle();
-                patternUsed = "TogglePattern";
-                return true;
-            }
-            if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object? sel) && sel is SelectionItemPattern sp)
-            {
-                sp.Select();
-                patternUsed = "SelectionItemPattern";
-                return true;
-            }
-            if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object? exp) && exp is ExpandCollapsePattern ep)
-            {
-                if (ep.Current.ExpandCollapseState == ExpandCollapseState.Collapsed)
-                    ep.Expand();
-                else
-                    ep.Collapse();
-                patternUsed = "ExpandCollapsePattern";
-                return true;
-            }
-        }
-        catch { }
-        return false;
-    }
-
-    private static bool TryUiaSetValueWithBefore(AutomationElement el, string text, bool clearFirst, out string? beforeValue, out ValuePattern? pattern)
-    {
-        beforeValue = null;
-        pattern = null;
-        try
-        {
-            if (el.TryGetCurrentPattern(ValuePattern.Pattern, out object? valObj) && valObj is ValuePattern vp)
-            {
-                if (vp.Current.IsReadOnly) return false;
-                beforeValue = vp.Current.Value ?? string.Empty;
-                string newValue = clearFirst ? text : beforeValue + text;
-                vp.SetValue(newValue);
-                pattern = vp;
-                return true;
-            }
-        }
-        catch { }
-        return false;
-    }
-
-    private static bool TryUiaScroll(AutomationElement el, string dir, int steps)
-    {
-        try
-        {
-            if (el.TryGetCurrentPattern(ScrollPattern.Pattern, out object? obj) && obj is ScrollPattern sp)
-            {
-                var hAmt = dir switch
-                {
-                    "left" => ScrollAmount.SmallDecrement,
-                    "right" => ScrollAmount.SmallIncrement,
-                    _ => ScrollAmount.NoAmount
-                };
-                var vAmt = dir switch
-                {
-                    "up" => ScrollAmount.SmallDecrement,
-                    "down" => ScrollAmount.SmallIncrement,
-                    _ => ScrollAmount.NoAmount
-                };
-                for (int i = 0; i < Math.Min(steps, 5); i++)
-                {
-                    sp.Scroll(hAmt, vAmt);
-                }
-                return true;
-            }
-        }
-        catch { }
-        return false;
-    }
-
-    private static bool TryBackgroundPostClick(IntPtr rootHwnd, int screenX, int screenY, string button)
-    {
+        error = null;
         IntPtr child = Win32.FindDeepestChildAtScreenPoint(rootHwnd, screenX, screenY);
         var pt = new Win32.POINT { X = screenX, Y = screenY };
         if (!Win32.ScreenToClient(child, ref pt)) return false;
@@ -1448,6 +1305,7 @@ public sealed class InputEngine : IInputBackend
                 bool d1 = Win32.PostMessage(child, Win32.WM_LBUTTONDOWN, new IntPtr(Win32.MK_LBUTTON), lParam);
                 bool u1 = Win32.PostMessage(child, Win32.WM_LBUTTONUP, IntPtr.Zero, lParam);
                 Thread.Sleep(20);
+                if ((error = writer.Check()) != null) return false;
                 bool d2 = Win32.PostMessage(child, Win32.WM_LBUTTONDBLCLK, new IntPtr(Win32.MK_LBUTTON), lParam);
                 bool u2 = Win32.PostMessage(child, Win32.WM_LBUTTONUP, IntPtr.Zero, lParam);
                 return d1 && u1 && d2 && u2;
@@ -1459,11 +1317,15 @@ public sealed class InputEngine : IInputBackend
         }
     }
 
-    private static bool TryBackgroundPostText(IntPtr childHwnd, string text, bool pressEnter)
+    private static bool TryBackgroundPostText(IntPtr childHwnd, string text, bool pressEnter,
+        OrdinaryBackgroundWriter writer, out string? error)
     {
+        error = null;
         if (childHwnd == IntPtr.Zero) return false;
+        int offset = 0;
         foreach (char c in text)
         {
+            if ((offset++ & 31) == 0 && (error = writer.Check()) != null) return false;
             if (c == '\r') continue;
             if (c == '\n')
             {
@@ -1477,6 +1339,7 @@ public sealed class InputEngine : IInputBackend
         }
         if (pressEnter)
         {
+            if ((error = writer.Check()) != null) return false;
             if (!Win32.PostMessage(childHwnd, Win32.WM_KEYDOWN, new IntPtr(0x0D), IntPtr.Zero)) return false;
             if (!Win32.PostMessage(childHwnd, Win32.WM_KEYUP, new IntPtr(0x0D), IntPtr.Zero)) return false;
         }

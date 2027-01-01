@@ -45,6 +45,7 @@ public partial class App : Application
     private string _modeLabel = "auto";
     private string _activeLangTag = "en";
     private bool _visible;
+    private bool _pillOnly;
     private bool _stayVisible;
     private DateTime _lastActivityUtc = DateTime.UtcNow;
 
@@ -117,7 +118,8 @@ public partial class App : Application
             hideDelay.Tick += (_, _) =>
             {
                 hideDelay.Stop();
-                if (_broker.EffectiveStopped) HideHud();
+                if (_broker.EffectiveStopped && _broker.BuildStatusSnapshot().Sessions?.Any(s => s.ProtectedWindow != null) != true)
+                    HideHud();
             };
             hideDelay.Start();
         };
@@ -151,7 +153,9 @@ public partial class App : Application
         _idleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         _idleTimer.Tick += (_, _) =>
         {
-            if (!_stayVisible && _visible && !_broker.EffectivePaused && !_broker.EffectiveStopped && (DateTime.UtcNow - _lastActivityUtc).TotalSeconds > 45)
+            if (!_stayVisible && _visible && !_broker.EffectivePaused && !_broker.EffectiveStopped &&
+                _broker.BuildStatusSnapshot().Sessions?.Any(s => s.ProtectedWindow != null) != true &&
+                (DateTime.UtcNow - _lastActivityUtc).TotalSeconds > 45)
             {
                 HideHud();
             }
@@ -619,6 +623,8 @@ public partial class App : Application
                 break;
 
             case "hide":
+                if (_broker.BuildStatusSnapshot().Sessions?.Any(s => s.ProtectedWindow != null) == true)
+                    return BuildStatus("protected_background", "Keep protected sessions visible.");
                 _stayVisible = false;
                 HideHud();
                 break;
@@ -627,7 +633,7 @@ public partial class App : Application
                 _lastActivityUtc = DateTime.UtcNow;
                 ApplyOptionalActionMeta(cmd, ref errorCode, ref message);
                 _broker.UpdateVisualMetadata(cmd.SessionId, _agentName, _cursorTheme, _hasCustomActionText ? _actionText : null, _modeLabel);
-                if (!_visible && !_broker.EffectiveStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                if ((!_visible || _pillOnly) && !_broker.EffectiveStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
                 else if (_visible)
                 {
                     if (cmd.MonitorBounds.HasValue)
@@ -648,7 +654,7 @@ public partial class App : Application
                 _lastActivityUtc = DateTime.UtcNow;
                 ApplyOptionalActionMeta(cmd, ref errorCode, ref message);
                 _broker.UpdateVisualMetadata(cmd.SessionId, _agentName, _cursorTheme, _hasCustomActionText ? _actionText : null, _modeLabel);
-                if (!_visible && !_broker.EffectiveStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                if ((!_visible || _pillOnly) && !_broker.EffectiveStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
                 else if (_visible && (!string.IsNullOrWhiteSpace(cmd.ActionText) || !string.IsNullOrWhiteSpace(cmd.ModeLabel) || !string.IsNullOrWhiteSpace(cmd.AgentName))) RefreshUi();
                 if (cmd.X.HasValue && cmd.Y.HasValue && _visible)
                     _borderWindow?.MoveVirtualCursor(cmd.X.Value, cmd.Y.Value, cmd.HighlightRect);
@@ -658,7 +664,7 @@ public partial class App : Application
                 _lastActivityUtc = DateTime.UtcNow;
                 ApplyOptionalActionMeta(cmd, ref errorCode, ref message);
                 _broker.UpdateVisualMetadata(cmd.SessionId, _agentName, _cursorTheme, _hasCustomActionText ? _actionText : null, _modeLabel);
-                if (!_visible && !_broker.EffectiveStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                if ((!_visible || _pillOnly) && !_broker.EffectiveStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
                 else if (_visible && (!string.IsNullOrWhiteSpace(cmd.ActionText) || !string.IsNullOrWhiteSpace(cmd.ModeLabel) || !string.IsNullOrWhiteSpace(cmd.AgentName))) RefreshUi();
                 if (cmd.X.HasValue && cmd.Y.HasValue && _visible)
                 {
@@ -669,7 +675,7 @@ public partial class App : Application
 
             case "highlight":
                 _lastActivityUtc = DateTime.UtcNow;
-                if (!_visible && !_broker.EffectiveStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
+                if ((!_visible || _pillOnly) && !_broker.EffectiveStopped) ShowHud(cmd.MonitorBounds, cmd.MonitorDpiScale);
                 if (cmd.HighlightRect.HasValue && _visible) _borderWindow?.ShowHighlight(cmd.HighlightRect.Value);
                 break;
 
@@ -704,6 +710,8 @@ public partial class App : Application
                 break;
 
             case "shutdown":
+                if (_broker.BuildStatusSnapshot().Sessions?.Any(s => s.ProtectedWindow != null) == true)
+                    return BuildStatus("protected_background", "Disconnect bound sessions before shutting down the HUD.");
                 Dispatcher.BeginInvoke(() => Shutdown(0));
                 break;
         }
@@ -735,6 +743,7 @@ public partial class App : Application
                ?? new MonitorInfoModel { Bounds = DpiHelper.GetVirtualScreenBounds(), DpiScale = 1.0 });
 
         _visible = true;
+        _pillOnly = false;
         _borderWindow?.SetAgentIdentity(_agentName, _cursorTheme);
         _borderWindow?.Show();
         _borderWindow?.SetMonitor(mon.Bounds, mon.DpiScale);
@@ -756,12 +765,34 @@ public partial class App : Application
         if (_broker == null) return;
         var ui = ResolveUiStrings();
         var status = _broker.BuildStatusSnapshot(_visible, _activeLangTag);
+        bool protectedActive = status.Sessions?.Any(s => s.ProtectedWindow != null) == true;
+        bool onlyProtected = protectedActive && status.Sessions!.All(s => s.ProtectedWindow != null);
+        if (protectedActive && !_visible)
+        {
+            // A bound MCP only needs the non-activating pill and its controls.
+            // No full-screen border, animated pointer or action label from a document.
+            _visible = true;
+            _pillWindow?.Show();
+            var monitor = DpiHelper.GetMonitors().FirstOrDefault(m => m.IsPrimary);
+            if (monitor != null) _pillWindow?.PositionOnMonitor(monitor.Bounds, monitor.DpiScale);
+        }
+        if (onlyProtected)
+        {
+            _pillOnly = true;
+            _borderWindow?.Hide();
+        }
+        else if (_pillOnly && !protectedActive && status.Sessions?.Count == 0)
+        {
+            _pillOnly = false;
+            if (_stayVisible && _visible) _borderWindow?.Show();
+            else if (!status.Paused && !status.Stopped) HideHud();
+        }
         _borderWindow?.SetAgentIdentity(status.AgentName, status.CursorTheme);
         _pillWindow?.UpdateView(
             status.AgentName,
             status.CursorTheme,
-            EffectiveActionText(ui),
-            _modeLabel,
+            onlyProtected ? ui.Protection.Banner : EffectiveActionText(ui),
+            onlyProtected ? "background" : _modeLabel,
             status.Paused,
             status.Stopped,
             status.BackgroundOnlyLock,

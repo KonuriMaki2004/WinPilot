@@ -36,7 +36,7 @@
 ## 核心特色
 
 - **即時磨砂玻璃 HUD（對 AI 截圖隱形 · 20 語系自動跟隨）**：頂部深色玻璃膠囊支援自訂 `--agent-name`、一鍵 **僅背景** 鎖定、**暫停/繼續** 與全域急停快捷鍵 **`Ctrl+Alt+Esc`**；內建 20 種語言並自動監聽 Antigravity 設定檔，切換語言無需重啟。
-- **雙游標獨立輸入引擎**：優先採用 UIA 語意模式（`Invoke`、`Toggle`、`Value`、`Scroll` 等）與子視窗 `PostMessage` 純背景操作，絕不搶佔實體滑鼠與焦點；必要時透過 50ms 原子級微接管完成輸入並立即歸位實體滑鼠，完全避開輸入法干擾。
+- **保護前景工作**　以 `winpilot mcp --background-window 0xHWND` 為每個 Agent [綁定一個視窗](plugin/BACKGROUND.md)。不同應用程式可並行操作已驗證的文字方塊與按鈕，同一應用程式的寫入須依序執行。應用程式仍可能自行啟用視窗。一般 `auto` 模式可使用真實鍵盤與滑鼠。
 - **WGC GPU 擷取 + UIA 去噪 + 本地 OCR + 1:1 局部放大**：原生支援 DirectX / OpenGL / 3D / Unity 及遭遮擋的 Electron 視窗；內建 Qt5/Qt6 與 Electron 控制項去噪、精簡 UTF-8 摘要（節省 >70% Token）與 6 槽 `snapshotId` 多視窗位移補償快取。
 - **原生 MCP 影像回傳 + 批次操作**：透過 `winpilot_batch` 單次呼叫完成多步驟流程（`點擊 -> 輸入 -> 快捷鍵 -> 等待 -> 快照`），並支援 ~70ms 純 UIA 無圖快照。
 

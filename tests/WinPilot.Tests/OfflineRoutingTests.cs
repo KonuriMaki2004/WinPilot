@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows.Automation;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -14,8 +15,22 @@ namespace WinPilot.Tests;
 /// </summary>
 internal static class OfflineRoutingTests
 {
-    private sealed class FakeWindowBackend : IWindowBackend
+    private sealed class TestCache : IDisposable
     {
+        public string Path { get; } = System.IO.Path.GetTempFileName();
+        public void Dispose() => File.Delete(Path);
+    }
+
+    private sealed class FakeWindowBackend : IWindowBackend, IWindowActivity
+    {
+        public long Created = 23;
+        public long Visits;
+        public string? Block;
+        public WindowIdentity? ReadIdentity(nint hwnd) => Windows.TryGetValue(hwnd, out var w)
+            ? new WindowIdentity(w.HwndHex, w.ProcessId, Created, 1, 2, "form") : null;
+        public IWindowActivity ObserveWindow(WindowIdentity target) => this;
+        public WindowActivity Read() => new(Block, Visits, ForegroundHwnd, ForegroundHwnd, 1);
+        public void Dispose() { }
         public readonly Dictionary<IntPtr, WindowInfoModel> Windows = new();
         public IntPtr ForegroundHwnd;
         public readonly List<string> Calls = new();
@@ -102,6 +117,16 @@ internal static class OfflineRoutingTests
         private readonly FakeWindowBackend _wins;
 
         public FakeCaptureBackend(FakeWindowBackend wins) => _wins = wins;
+        public bool UnsafeFrame;
+        public bool CaptureFail;
+        public bool? LastWindowOnly;
+        public CaptureFrame CaptureWindow(nint hwnd, CaptureRequestOptions options)
+        {
+            LastWindowOnly = options.WindowOnly;
+            if (CaptureFail) throw new InvalidOperationException("No provider.");
+            if (UnsafeFrame) return MakeDummyFrame(new RectBox(0, 0, 16, 16), "screen_bitblt");
+            return CaptureWindow(hwnd);
+        }
 
         public CaptureFrame CaptureWindow(IntPtr hWnd, string preferredMethod = "auto", string? processName = null)
         {
@@ -128,10 +153,13 @@ internal static class OfflineRoutingTests
     private sealed class FakeUiaBackend : IUiaBackend
     {
         public readonly Dictionary<IntPtr, List<UiElementInfo>> ByWindow = new();
+        public bool Timeout, Unavailable;
+        public Action? OnObservation;
 
         public UiaWalkResult InspectWindow(IntPtr hWnd, RectBox captureBoundsScreen, int maxElements = 120, int maxDepth = 24, string? query = null, int timeoutMs = 3500)
         {
-            var res = new UiaWalkResult();
+            OnObservation?.Invoke();
+            var res = new UiaWalkResult { TimedOut = Timeout, ClientUnavailable = Unavailable };
             if (!ByWindow.TryGetValue(hWnd, out var list)) return res;
             foreach (var el in list)
             {
@@ -190,6 +218,14 @@ internal static class OfflineRoutingTests
         public bool Enabled { get; set; } = true;
         public string? SessionId => "sess_mock";
         public string? BrokerInstanceId => "hud_inst_1";
+        public bool Disconnected;
+        public long Revision;
+        public BrokerResponse? SendBackground(BrokerRequest req)
+            => Disconnected ? null : new BrokerResponse
+            {
+                Ok = true, SessionId = SessionId, BrokerInstanceId = BrokerInstanceId,
+                BackgroundEpoch = 1, LeaseId = "writer", BackgroundRevision = Revision
+            };
         public long LastKnownLeaseEpoch => 1;
         public long LastKnownUserInputEpoch => 1;
         private DesktopLeaseSummary? _activeLease;
@@ -198,6 +234,7 @@ internal static class OfflineRoutingTests
         {
             Ok = true,
             InstanceId = "hud_inst_1",
+            SupportsBackgroundProtection = true,
             StateEpoch = 1
         };
 
@@ -285,6 +322,126 @@ internal static class OfflineRoutingTests
 
     public static async Task RunAllAsync(Action<string, Action> run, Func<string, Func<Task>, Task> runAsync, Action<bool, string> assert)
     {
+        await runAsync("BG15: interrupted UIA observations never publish partial refs or matching wait results", async () =>
+        {
+            foreach (string reason in new[] { "uia_client_unavailable", "uia_timeout", "target_in_use", "paused_by_user" })
+            {
+                var (s, w, _, uia, input, h) = CreateHarness();
+                assert(s.ProtectForeground("0x1001") == null, "Bind.");
+                uia.ByWindow[0x1001] = [new UiElementInfo { RefId = "e1", ControlType = "Edit", Name = "sample", Source = "uia" }];
+                uia.Unavailable = reason == "uia_client_unavailable";
+                uia.Timeout = reason == "uia_timeout";
+                uia.OnObservation = () =>
+                {
+                    if (reason == "target_in_use") w.Block = reason;
+                    if (reason == "paused_by_user") h.GuardProvider = () => new HudStatusResponse
+                        { Ok = true, InstanceId = h.BrokerInstanceId, UserPaused = true };
+                };
+                var wait = await s.WaitAsync("sample", 300);
+                assert(!wait.Success && wait.ErrorCode == reason, $"Wait after {reason}: {wait.Success}, {wait.ErrorCode}");
+                var snap = await s.SnapshotAsync(new SnapshotOptions { IncludeScreenshot = false, IncludeOcr = "never" });
+                assert(!snap.Success && snap.ErrorCode == reason && snap.Elements.Count == 0 && input.Calls.Count == 0,
+                    $"No partial observation after {reason}. Received {snap.ErrorCode}.");
+            }
+        });
+        await runAsync("BG05: exact startup binding denies unpinned or foreground routes, including late batch steps", async () =>
+        {
+            var (s, w, cap, _, input, h) = CreateHarness();
+            assert(s.ProtectForeground("AppA") != null, "Do not accept a title or app name.");
+            h.Enabled = false;
+            assert(s.ProtectForeground("0x1001") != null, "Headless protection must fail closed.");
+            h.Enabled = true;
+            assert(s.ProtectForeground("0x1001") == null && s.ProtectedWindow == "0x00001001", "Expected bound window.");
+            assert(s.ProtectForeground("0x2002") != null, "Cannot rebind.");
+            s.DefaultMode = "foreground";
+            var snap = await s.SnapshotAsync(new SnapshotOptions { IncludeScreenshot = false, IncludeOcr = "never" });
+            assert(s.DefaultMode == "background" && snap.TargetWindow?.ProcessId == 101, "Default to original binding.");
+            var blocked = new[]
+            {
+                s.Click(x: 10, y: 20), s.Click("e1", button: "right", snapshotId: snap.SnapshotId),
+                s.Click("e1", mode: "auto", snapshotId: snap.SnapshotId), s.Click("e1", window: "0x2002", snapshotId: snap.SnapshotId),
+                s.Click("e1"), s.TypeText("x", "e1", pressEnter: true, snapshotId: snap.SnapshotId),
+                s.TypeText("x", mode: "foreground"), s.Scroll(), s.Hotkey("Enter"), s.Drag(0,0,1,1),
+                s.WindowControl("focus", "0x1001"), s.WindowControl("launch", target: "test", background: true)
+            };
+            assert(blocked.All(r => !r.Success && r.Retryable == false), "Raw paths must fail closed.");
+            var batch = await s.ExecuteBatchAsync([new() { Action = "click", RefId = "e1" }, new() { Action = "focus" }],
+                snapshotId: snap.SnapshotId, focusPolicy: new FocusPolicy { Scope = "batch" });
+            assert(!batch.Success && batch.CompletedSteps == 0 && w.Calls.Count == 0 && input.Calls.Count == 0 &&
+                cap.Calls.Count == 0, "A prohibited batch must have no side effects.");
+        });
+
+        await runAsync("BG06: protected snapshots, OCR and waits never restore or use a desktop frame", async () =>
+        {
+            var (s, w, cap, _, _, _) = CreateHarness();
+            assert(s.ProtectForeground("0x1001") == null, "Bind.");
+            foreach (var bad in new SnapshotOptions[] { new() { FullScreen = true }, new() { MonitorIndex = 1 },
+                new() { Window = "0x2002" }, new() { Window = "Project" }, new() { CaptureMethod = "bitblt" } })
+                assert(!(await s.SnapshotAsync(bad)).Success, "Denied capture selector.");
+            w.Windows[0x1001].IsMinimized = true;
+            assert(!(await s.SnapshotAsync(new())).Success && w.Calls.Count == 0 && cap.Calls.Count == 0, "No implicit restore.");
+            w.Windows[0x1001].IsMinimized = false;
+            cap.UnsafeFrame = true;
+            var unsafeSnap = await s.SnapshotAsync(new() { IncludeOcr = "never" });
+            assert(!unsafeSnap.Success && unsafeSnap.ImageBytes == null && cap.LastWindowOnly == true, "Reject screen pixels from a backend.");
+            cap.CaptureFail = true;
+            var failed = await s.SnapshotAsync(new() { IncludeOcr = "always" });
+            assert(!failed.Success && failed.ImageBytes == null, "Report capture failure.");
+            assert(!(await s.WaitAsync(timeoutMs: 100)).Success && cap.LastWindowOnly == true, "Visual waits do not capture the desktop.");
+            assert(!cap.Calls.Contains("capture_monitor"), "Monitor path unreachable.");
+        });
+
+        await runAsync("BG07: stale target, transient visit, revoked observation and disconnected HUD stop writes", async () =>
+        {
+            foreach (string test in new[] { "recycle", "closed", "visit", "modal", "pause-resume", "eof" })
+            {
+                var (s, w, _, _, input, h) = CreateHarness();
+                assert(s.ProtectForeground("0x1001") == null, "Bind.");
+                var snap = await s.SnapshotAsync(new() { IncludeScreenshot = false, IncludeOcr = "never" });
+                switch (test)
+                {
+                    case "recycle": w.Created++; break;
+                    case "closed": w.Windows.Remove(0x1001); break;
+                    case "visit": w.Visits++; break;
+                    case "modal": w.Block = "target_dialog"; break;
+                    case "pause-resume": h.Revision++; break;
+                    case "eof": h.Disconnected = true; break;
+                }
+                var result = s.Click("e1", snapshotId: snap.SnapshotId);
+                assert(!result.Success && result.Retryable == false && input.Calls.Count == 0 &&
+                    result.ErrorCode is "window_identity_changed" or "window_closed" or "needs_observation" or "target_dialog" or "broker_unavailable",
+                    $"Stop before any action for {test}, got {result.ErrorCode}.");
+            }
+        });
+
+        await runAsync("CLI: cached UIA ref with no runtime identity cannot become a coordinate click", async () =>
+        {
+            var (s, w, c, u, input, h) = CreateHarness();
+            var snap = await s.SnapshotAsync(new SnapshotOptions { Window = "AppA", IncludeScreenshot = false, IncludeOcr = "never" });
+            using var cache = new TestCache();
+            s.SaveCliCache(cache.Path);
+            var restored = new PilotSession(w, c, u, input, h);
+            restored.LoadCliCache(cache.Path);
+            var click = restored.Click(refId: "e1", snapshotId: snap.SnapshotId);
+            var type = restored.TypeText("test", refId: "e1", snapshotId: snap.SnapshotId);
+            var scroll = restored.Scroll(refId: "e1", snapshotId: snap.SnapshotId);
+            assert(new[] { click, type, scroll }.All(r => !r.Success && r.ErrorCode == "stale_element") &&
+                input.Calls.Count == 0, "Missing CLI identity must fail before dispatch.");
+        });
+
+        await runAsync("CLI: expired disk snapshot is unusable even when the HWND and PID still match", async () =>
+        {
+            var (s, w, c, u, input, h) = CreateHarness();
+            var snap = await s.SnapshotAsync(new SnapshotOptions { Window = "AppA", IncludeScreenshot = false, IncludeOcr = "never" });
+            using var cache = new TestCache();
+            s.SaveCliCache(cache.Path);
+            File.SetLastWriteTimeUtc(cache.Path, DateTime.UtcNow.AddHours(-1));
+            var restored = new PilotSession(w, c, u, input, h);
+            restored.LoadCliCache(cache.Path);
+            var click = restored.Click(refId: "e1", snapshotId: snap.SnapshotId);
+            assert(!click.Success && click.ErrorCode == "snapshot_expired" && input.Calls.Count == 0, "Reject stale CLI cache.");
+        });
+
         await runAsync("Offline: Multi-window batch pinned by snapshotId routes click, hotkey, focus, and snapshotAfter strictly to Window A", async () =>
         {
             var (session, wins, cap, _, input, _) = CreateHarness();
@@ -484,12 +641,13 @@ internal static class OfflineRoutingTests
             // 4. CLI cache round-trip: SaveCliCache -> fresh PilotSession.LoadCliCache -> close A -> B foreground -> click/type(refId=o1) -> ZERO dispatches!
             {
                 var (s1, w, c, u, _, h, _) = await SetupWithO1();
-                s1.SaveCliCache();
+                using var cache = new TestCache();
+                s1.SaveCliCache(cache.Path);
                 w.Windows.Remove(new IntPtr(0x1001));
                 w.SetForeground(new IntPtr(0x2002));
                 var freshInput = new FakeInputBackend();
                 var s2 = new PilotSession(w, c, u, freshInput, h);
-                s2.LoadCliCache();
+                s2.LoadCliCache(cache.Path);
 
                 var cliClick = s2.Click(refId: "o1");
                 var cliType = s2.TypeText("cli_secret", refId: "o1");

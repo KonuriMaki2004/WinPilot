@@ -13,7 +13,7 @@ using WinPilot.Core.Native;
 
 namespace WinPilot.Core.Automation;
 
-public sealed class PilotSession
+public sealed partial class PilotSession
 {
     private const int MaxCachedSnapshots = 6;
 
@@ -23,6 +23,10 @@ public sealed class PilotSession
         public required Dictionary<string, UiElementInfo> ElementsByRef { get; init; }
         public required Dictionary<string, AutomationElement> LiveUiaByRef { get; init; }
         public TargetBinding? Binding { get; init; }
+        public WindowIdentity? Identity { get; init; }
+        public Dictionary<string, int[]>? CachedRuntimeIds { get; init; }
+        public long CapturedAtMs { get; init; } = Environment.TickCount64;
+        public Observation? ProtectedObservation { get; init; }
     }
 
     private static readonly JsonSerializerOptions CacheJsonOpts = new()
@@ -44,6 +48,7 @@ public sealed class PilotSession
     private readonly Dictionary<string, SnapshotCacheEntry> _snapshotRing = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> _snapshotOrder = new();
     private long _snapshotSeq;
+    private readonly string _snapshotNamespace = Guid.NewGuid().ToString("N")[..12];
     private SnapshotCacheEntry? _latestEntry;
     private TargetBinding? _activeTargetBinding;
     private string? _lastSeenHudInstanceId;
@@ -87,7 +92,7 @@ public sealed class PilotSession
     public string DefaultMode
     {
         get => _defaultMode;
-        set => _defaultMode = value is "background" or "foreground" ? value : "auto";
+        set => _defaultMode = _protection != null ? "background" : value is "background" or "foreground" ? value : "auto";
     }
 
     public SnapshotResult? LastSnapshot => _latestEntry?.Snapshot;
@@ -96,6 +101,26 @@ public sealed class PilotSession
         => SnapshotInternalAsync(options, activeBatchToken: null);
 
     private async Task<SnapshotResult> SnapshotInternalAsync(SnapshotOptions options, ExecutionAuthorityToken? activeBatchToken)
+    {
+        if (_protection == null) return await CaptureSnapshotAsync(options, activeBatchToken, null);
+        if (options.FullScreen || options.MonitorIndex.HasValue ||
+            options.CaptureMethod?.ToLowerInvariant() is not ("auto" or "wgc" or "printwindow") ||
+            !string.IsNullOrEmpty(options.SaveToPath))
+            return SnapshotError("protected_background", "Only window-scoped observation is allowed.", 0);
+        _protection.Observer.TrackControls();
+        if (Observe(options.Window, out var stamp) is { } blocked)
+            return SnapshotError(blocked, "The protected target cannot be observed.", 0);
+        options.Window = ProtectedWindow;
+        try { return await CaptureSnapshotAsync(options, null, stamp); }
+        catch (Exception)
+        {
+            return SnapshotError("window_capture_unavailable",
+                "Window-only capture failed. Try includeScreenshot=false and includeOcr=never.", 0);
+        }
+    }
+
+    private async Task<SnapshotResult> CaptureSnapshotAsync(SnapshotOptions options,
+        ExecutionAuthorityToken? activeBatchToken, Observation? observation)
     {
         var sw = Stopwatch.StartNew();
         WindowInfoModel? targetWin = null;
@@ -114,13 +139,15 @@ public sealed class PilotSession
         if (!options.FullScreen && !options.MonitorIndex.HasValue)
         {
             bool hasExplicitWindow = !string.IsNullOrWhiteSpace(options.Window);
-            targetWin = hasExplicitWindow
+            targetWin = _protection != null ? Windows.BuildWindowInfo(_protection.Target.Hwnd) : hasExplicitWindow
                 ? Windows.ResolveWindow(options.Window)
                 : Windows.GetForegroundWindowInfo() ?? Windows.ResolveWindow(null);
 
             // CRITICAL: NEVER silently fall back to full desktop monitor when an explicit window was requested!
             if (hasExplicitWindow && targetWin == null)
             {
+                if (_protection != null) return SnapshotError("window_identity_changed",
+                    "The protected window is no longer available.", sw.ElapsedMilliseconds);
                 return SnapshotError("window_not_found",
                     $"Target window '{options.Window}' was not found. Refusing to fall back to full screen; pass fullScreen=true explicitly to capture a monitor.",
                     sw.ElapsedMilliseconds);
@@ -130,6 +157,8 @@ public sealed class PilotSession
             {
                 if (targetWin.IsMinimized)
                 {
+                    if (_protection != null)
+                        return SnapshotError("window_minimized", "Restore the target manually.", sw.ElapsedMilliseconds);
                     // Restoring a minimized window mutates desktop state -> enforce unified session guard AND Broker desktop lease (P0-2: X06/X07/X09)!
                     var guardStatus = Hud.GetGuardStatus();
                     bool canRestore = guardStatus != null && guardStatus.Ok
@@ -246,6 +275,7 @@ public sealed class PilotSession
             _activeTargetBinding = null;
         }
 
+        var identity = targetWin == null ? null : Windows.ReadIdentity(targetWin.Hwnd);
         RectBox? fullWindowBoundsAtCapture = targetWin?.Bounds;
         bool ocrAlways = string.Equals(options.IncludeOcr, "always", StringComparison.OrdinalIgnoreCase);
         bool ocrAuto = string.Equals(options.IncludeOcr, "auto", StringComparison.OrdinalIgnoreCase);
@@ -261,7 +291,7 @@ public sealed class PilotSession
                 ? ui.FormatObserveRegion(Truncate(targetWin.Title, 18))
                 : ui.FormatObserveWindow(Truncate(targetWin.Title, 22)))
             : ui.ActionObserveDesktop;
-        Hud.NotifyAction(titleLabel, _defaultMode, mon.Bounds, mon.DpiScale);
+        if (_protection == null) Hud.NotifyAction(titleLabel, _defaultMode, mon.Bounds, mon.DpiScale);
 
         CaptureFrame? frame = null;
         UiaWalkResult? uiaWalk = null;
@@ -276,7 +306,7 @@ public sealed class PilotSession
         if (needPixelsUpfront && options.IncludeUia && targetWin != null)
         {
             var win = targetWin;
-            var capTask = Task.Run(() => Capture.CaptureWindow(win.Hwnd, capReqOpts));
+            var capTask = Task.Run(() => CaptureBound(win.Hwnd, capReqOpts));
             var uiaTask = Task.Run(() => Uia.InspectWindow(win.Hwnd, win.Bounds, options.MaxElements, options.MaxDepth, options.Query));
             await Task.WhenAll(capTask, uiaTask);
             frame = capTask.Result;
@@ -287,7 +317,7 @@ public sealed class PilotSession
             if (needPixelsUpfront)
             {
                 frame = targetWin != null
-                    ? Capture.CaptureWindow(targetWin.Hwnd, capReqOpts)
+                    ? CaptureBound(targetWin.Hwnd, capReqOpts)
                     : Capture.CaptureMonitor(options.MonitorIndex);
             }
             if (options.IncludeUia && targetWin != null)
@@ -312,6 +342,10 @@ public sealed class PilotSession
 
         if (uiaWalk != null)
         {
+            if (_protection != null && (uiaWalk.ClientUnavailable || uiaWalk.TimedOut))
+                return SnapshotError(uiaWalk.ClientUnavailable ? "uia_client_unavailable" : "uia_timeout",
+                    "No control references were published. A window-only image can be requested with includeUia=false.",
+                    sw.ElapsedMilliseconds);
             foreach (var el in uiaWalk.Elements)
             {
                 if (isCropped)
@@ -342,7 +376,7 @@ public sealed class PilotSession
         if (runOcr)
         {
             frame ??= targetWin != null
-                ? Capture.CaptureWindow(targetWin.Hwnd, options.CaptureMethod, targetWin.ProcessName)
+                ? CaptureBound(targetWin.Hwnd, capReqOpts)
                 : Capture.CaptureMonitor(options.MonitorIndex);
 
             var (ocrElements, note) = await Ocr.RecognizeAsync(frame, combinedElements, 60, options.Query);
@@ -389,7 +423,7 @@ public sealed class PilotSession
         var result = new SnapshotResult
         {
             Success = true,
-            SnapshotId = $"snap_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}_{Interlocked.Increment(ref _snapshotSeq)}",
+            SnapshotId = $"snap_{_snapshotNamespace}_{Interlocked.Increment(ref _snapshotSeq)}",
             TimestampUtc = DateTime.UtcNow,
             CaptureMethod = frame?.Method ?? "none",
             TargetWindow = targetWin,
@@ -412,9 +446,20 @@ public sealed class PilotSession
             ElapsedMs = sw.ElapsedMilliseconds
         };
 
+        if (identity != null && (identity.ProcessId != targetWin!.ProcessId || Windows.ReadIdentity(targetWin.Hwnd) != identity))
+            return SnapshotError("window_closed", "Target changed during capture. Select it again.", sw.ElapsedMilliseconds);
+
+        if (observation.HasValue)
+        {
+            var error = Observe(options.Window, out var after);
+            if (error != null || observation != after || identity != _protection?.Target)
+                return SnapshotError(error ?? "needs_observation", "Target changed during capture.", sw.ElapsedMilliseconds);
+        }
         var entry = new SnapshotCacheEntry
         {
             Snapshot = result,
+            Identity = identity,
+            ProtectedObservation = observation,
             ElementsByRef = combinedElements.ToDictionary(e => e.RefId, StringComparer.OrdinalIgnoreCase),
             LiveUiaByRef = liveUia,
             Binding = targetWin?.ToBinding()
@@ -422,46 +467,6 @@ public sealed class PilotSession
         CacheSnapshot(entry);
 
         return result;
-    }
-
-    public void SaveCliCache()
-    {
-        if (_latestEntry == null) return;
-        try
-        {
-            string path = Path.Combine(Path.GetTempPath(), "winpilot_last_snapshot.json");
-            File.WriteAllText(path, JsonSerializer.Serialize(_latestEntry.Snapshot, CacheJsonOpts));
-        }
-        catch { }
-    }
-
-    public void LoadCliCache()
-    {
-        try
-        {
-            string path = Path.Combine(Path.GetTempPath(), "winpilot_last_snapshot.json");
-            if (!File.Exists(path)) return;
-            var cached = JsonSerializer.Deserialize<SnapshotResult>(File.ReadAllText(path), CacheJsonOpts);
-            if (cached == null || !cached.Success) return;
-
-            TargetBinding? binding = null;
-            if (cached.TargetWindow != null && WindowManager.TryParseHwnd(cached.TargetWindow.HwndHex, out IntPtr parsed))
-            {
-                cached.TargetWindow.Hwnd = parsed;
-                binding = cached.TargetWindow.ToBinding();
-                _activeTargetBinding = binding;
-            }
-
-            var entry = new SnapshotCacheEntry
-            {
-                Snapshot = cached,
-                ElementsByRef = cached.Elements.ToDictionary(e => e.RefId, StringComparer.OrdinalIgnoreCase),
-                LiveUiaByRef = new Dictionary<string, AutomationElement>(StringComparer.OrdinalIgnoreCase),
-                Binding = binding
-            };
-            CacheSnapshot(entry);
-        }
-        catch { }
     }
 
     /// <summary>
@@ -481,6 +486,7 @@ public sealed class PilotSession
         string? snapshotId = null)
     {
         var sw = Stopwatch.StartNew();
+        if (_protection != null) return ProtectedDenied("window_control");
         string op = (operation ?? string.Empty).Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(op))
             return Fail("window_control", "invalid_argument", "Specify an operation: launch, focus, restore, maximize, minimize, close, or move_resize.");
@@ -731,6 +737,9 @@ public sealed class PilotSession
         string? expectedHudInstance,
         ForegroundExecutionContext? fgCtx)
     {
+        if (_protection != null)
+            return ProtectedWrite(new BatchStep { Action = "click", RefId = refId, Button = button, X = x, Y = y,
+                Verify = verify, Expect = expect }, window, mode, snapshotId);
         if (TryGetGuardFailure("click", out var blocked, out bool bgLock, out _, expectedHudInstance))
         {
             RecordActionAudit(blocked, pinnedBinding);
@@ -759,7 +768,8 @@ public sealed class PilotSession
             screenY = adjusted.CenterY;
             highlight = adjusted;
             label = !string.IsNullOrWhiteSpace(info.Name) ? info.Name : $"{info.ControlType} {info.RefId}";
-            uiaEl = ResolveLiveUia(ctx, info, adjusted);
+            if (!TryResolveLiveUia(ctx, info, out uiaEl))
+                return Fail("click", "stale_element", "Cannot verify control identity in the bound window. Take a new snapshot.");
         }
         else if (x.HasValue && y.HasValue)
         {
@@ -817,6 +827,10 @@ public sealed class PilotSession
         string? expectedHudInstance,
         ForegroundExecutionContext? fgCtx)
     {
+        if (_protection != null)
+            return ProtectedWrite(new BatchStep { Action = "type", Text = text, RefId = refId, X = x, Y = y,
+                ClearFirst = clearFirst, PressEnter = pressEnter, TextMode = textMode, NewlinePolicy = newlinePolicy,
+                AllowSubmit = allowSubmit, Verify = verify, Expect = expect }, window, mode, snapshotId);
         if (TryGetGuardFailure("type", out var blocked, out bool bgLock, out _, expectedHudInstance))
         {
             RecordActionAudit(blocked, pinnedBinding);
@@ -840,7 +854,8 @@ public sealed class PilotSession
             }
             var adjusted = info.BoundsScreen.Offset(deltaX, deltaY);
             rect = adjusted;
-            uiaEl = ResolveLiveUia(ctx, info, adjusted);
+            if (!TryResolveLiveUia(ctx, info, out uiaEl))
+                return Fail("type", "stale_element", "Cannot verify control identity in the bound window. Take a new snapshot.");
         }
         else if (x.HasValue && y.HasValue)
         {
@@ -860,7 +875,8 @@ public sealed class PilotSession
             BaselineUserInputEpoch: fgCtx?.BaselineUserInputEpoch,
             AbortOnUserInput: fgCtx?.AbortOnUserInput ?? true,
             RestoreCursor: fgCtx?.RestoreCursor ?? true,
-            BrokerToken: fgCtx?.BrokerToken);
+            BrokerToken: fgCtx?.BrokerToken,
+            MidActionAbortCheck: fgCtx?.MidActionAbortCheck);
 
         var beforeState = CapturePreActionUiaState(uiaEl, verify, expect);
         var res = Input.TypeText(targetHwnd, text, uiaEl, rect, clearFirst, pressEnter, mode ?? _defaultMode, bgLock, typeOpts);
@@ -889,6 +905,7 @@ public sealed class PilotSession
         string? expectedHudInstance,
         ForegroundExecutionContext? fgCtx)
     {
+        if (_protection != null) return ProtectedDenied("hotkey");
         if (TryGetGuardFailure("hotkey", out var blocked, out bool bgLock, out _, expectedHudInstance))
         {
             RecordActionAudit(blocked, pinnedBinding);
@@ -932,6 +949,7 @@ public sealed class PilotSession
         string? expectedHudInstance,
         ForegroundExecutionContext? fgCtx)
     {
+        if (_protection != null) return ProtectedDenied("scroll");
         if (TryGetGuardFailure("scroll", out var blocked, out bool bgLock, out _, expectedHudInstance))
         {
             RecordActionAudit(blocked, pinnedBinding);
@@ -954,7 +972,8 @@ public sealed class PilotSession
             var adjusted = info.BoundsScreen.Offset(deltaX, deltaY);
             screenX = adjusted.CenterX;
             screenY = adjusted.CenterY;
-            uiaEl = ResolveLiveUia(ctx, info, adjusted);
+            if (!TryResolveLiveUia(ctx, info, out uiaEl))
+                return Fail("scroll", "stale_element", "Cannot verify control identity in the bound window. Take a new snapshot.");
         }
         else if (x.HasValue && y.HasValue)
         {
@@ -1004,6 +1023,7 @@ public sealed class PilotSession
         string? expectedHudInstance,
         ForegroundExecutionContext? fgCtx)
     {
+        if (_protection != null) return ProtectedDenied("drag");
         if (TryGetGuardFailure("drag", out var blocked, out bool bgLock, out _, expectedHudInstance))
         {
             RecordActionAudit(blocked, pinnedBinding);
@@ -1036,6 +1056,12 @@ public sealed class PilotSession
         string? expectedHudInstance)
     {
         var sw = Stopwatch.StartNew();
+        if (_protection != null)
+        {
+            if (CheckProtection(window, out _) is string code) return ProtectedDenied("wait", code);
+            window = ProtectedWindow;
+            expectedHudInstance = _protection.BrokerId;
+        }
         if (TryGetGuardFailure("wait", out var initialBlocked, out _, out _, expectedHudInstance))
             return initialBlocked;
 
@@ -1044,7 +1070,8 @@ public sealed class PilotSession
 
         IntPtr targetHwnd = binding?.Hwnd ?? IntPtr.Zero;
         var ui = WinPilotStrings.Current;
-        Hud.NotifyAction(
+        if (_protection != null && binding?.Hwnd != _protection.Target.Hwnd) return ProtectedDenied("wait", "target_conflict");
+        if (_protection == null) Hud.NotifyAction(
             string.IsNullOrWhiteSpace(waitForText) ? ui.ActionWaitStable : ui.FormatWaitText(waitForText),
             _defaultMode);
 
@@ -1055,6 +1082,8 @@ public sealed class PilotSession
         {
             if (TryGetGuardFailure("wait", out var blocked, out _, out _, expectedHudInstance))
                 return blocked;
+            if (_protection != null && CheckProtection(window, out _, checkHud: false) is string code)
+                return ProtectedDenied("wait", code);
 
             if (binding != null && !Windows.IsWindowAlive(binding.Hwnd, binding.ProcessId))
                 return Fail("wait", "window_closed", "Bound target window closed during wait.");
@@ -1066,6 +1095,12 @@ public sealed class PilotSession
                     var winInfo = Windows.BuildWindowInfo(targetHwnd);
                     var bounds = winInfo?.Bounds ?? new RectBox(0, 0, 1920, 1080);
                     var walk = Uia.InspectWindow(targetHwnd, bounds, 80, 12, waitForText, 1200);
+                    if (_protection != null)
+                    {
+                        if (CheckProtection(window, out _) is string interrupted) return ProtectedDenied("wait", interrupted);
+                        if (walk.ClientUnavailable || walk.TimedOut)
+                            return ProtectedDenied("wait", walk.ClientUnavailable ? "uia_client_unavailable" : "uia_timeout");
+                    }
                     if (walk.Elements.Count > 0)
                     {
                         return new ActionResult
@@ -1083,10 +1118,17 @@ public sealed class PilotSession
             }
             else
             {
-                CaptureFrame curr = targetHwnd != IntPtr.Zero
-                    ? Capture.CaptureWindow(targetHwnd)
-                    : Capture.CaptureMonitor(null);
+                CaptureFrame curr;
+                try
+                {
+                    curr = targetHwnd != IntPtr.Zero
+                        ? CaptureBound(targetHwnd, new CaptureRequestOptions())
+                        : Capture.CaptureMonitor(null);
+                }
+                catch when (_protection != null) { return ProtectedDenied("wait", "window_capture_unavailable"); }
 
+                if (_protection != null && CheckProtection(window, out _) is string interrupted)
+                    return ProtectedDenied("wait", interrupted);
                 if (prev != null)
                 {
                     double diff = ScreenCapture.ComputeFrameDiff(prev, curr);
@@ -1131,6 +1173,8 @@ public sealed class PilotSession
         FocusPolicy? focusPolicy = null)
     {
         var sw = Stopwatch.StartNew();
+        if (_protection != null)
+            return await ProtectedBatchAsync(steps, window, mode, snapshotId, snapshotAfter, finalSnapshotOptions, focusPolicy);
         var batch = new BatchResult { TotalSteps = steps.Count };
         var policy = focusPolicy ?? new FocusPolicy();
         bool isBatchFocusScope = string.Equals(policy.Scope, "batch", StringComparison.OrdinalIgnoreCase);
@@ -1641,7 +1685,8 @@ public sealed class PilotSession
             return true;
 
         // 5. Verify bound HWND is still alive AND still belongs to the same ProcessId
-        if (!Windows.IsWindowAlive(binding.Hwnd, binding.ProcessId))
+        if (!Windows.IsWindowAlive(binding.Hwnd, binding.ProcessId) ||
+            (ctx?.Identity != null && Windows.ReadIdentity(binding.Hwnd) != ctx.Identity))
         {
             if (hasSnapId || hasExplicitWin || pinnedBinding != null || requiresSnapshotContext)
             {
@@ -1849,7 +1894,7 @@ public sealed class PilotSession
         }
     }
 
-    private static bool TryGetLeaseInvalidationError(
+    internal static bool TryGetLeaseInvalidationError(
         HudStatusResponse? liveGuard,
         ExecutionAuthorityToken token,
         out string? errorCode,
@@ -1935,6 +1980,13 @@ public sealed class PilotSession
         }
 
         _lastSeenHudInstanceId = status.InstanceId;
+        if (_protection != null && Hud.RequiresBackgroundWriter &&
+            (!status.Visible || !status.SupportsBackgroundProtection ||
+             status.Sessions?.Any(s => s.SessionId == _protection.SessionId && s.ProtectedWindow == ProtectedWindow) != true))
+        {
+            failure = Fail(action, "hud_unavailable", "The bound safety controls are not available.");
+            return true;
+        }
         backgroundOnlyLock = status.BackgroundOnlyLock || status.UserBackgroundOnlyLock;
 
         if (status.Stopped || status.UserStopped)
@@ -2018,11 +2070,12 @@ public sealed class PilotSession
         string? verify,
         ExpectSpec? expect,
         string? typedText,
-        string? textMode)
+        string? textMode,
+        BrokerResponse? backgroundLease = null)
     {
         if (!res.Success)
         {
-            res.Verification = new VerificationResult { Status = "failed", Method = "l0_delivery", Detail = res.ErrorCode };
+            res.Verification ??= new VerificationResult { Status = "failed", Method = "l0_delivery", Detail = res.ErrorCode };
             return;
         }
 
@@ -2038,7 +2091,7 @@ public sealed class PilotSession
         // L2 Explicit Expect Assertion (highest priority when specified)
         if (expect != null && !string.IsNullOrWhiteSpace(expect.Kind))
         {
-            var l2 = EvaluateExpect(binding, uiaEl, expect, vsw);
+            var l2 = EvaluateExpect(binding, uiaEl, expect, vsw, backgroundLease);
             res.Verification = l2;
             if (l2.Status is "failed" or "unsupported" or "unknown")
             {
@@ -2146,7 +2199,8 @@ public sealed class PilotSession
         };
     }
 
-    private VerificationResult EvaluateExpect(TargetBinding? binding, AutomationElement? uiaEl, ExpectSpec expect, Stopwatch sw)
+    private VerificationResult EvaluateExpect(TargetBinding? binding, AutomationElement? uiaEl, ExpectSpec expect,
+        Stopwatch sw, BrokerResponse? backgroundLease)
     {
         int timeoutMs = Math.Clamp(expect.TimeoutMs, 100, 15000);
         string kind = expect.Kind.Trim().ToLowerInvariant();
@@ -2154,6 +2208,16 @@ public sealed class PilotSession
 
         while (sw.ElapsedMilliseconds <= timeoutMs)
         {
+            if (_protection != null)
+            {
+                // Do not keep polling after a pause, TTL or pipe loss. If the
+                // application just opened a modal we can still verify its own
+                // title, but must not inspect the dialog or wait for it to close.
+                var grant = BackgroundRpc("check_background", backgroundLease);
+                string? lost = grant.Ok ? CheckProtection(null, out _) : grant.ErrorCode ?? "broker_unavailable";
+                if (lost != null && (lost != "target_dialog" || kind != "window_title_contains"))
+                    return new VerificationResult { Status = "unknown", Method = "expect", Detail = lost, ElapsedMs = sw.ElapsedMilliseconds };
+            }
             try
             {
                 switch (kind)
@@ -2190,6 +2254,10 @@ public sealed class PilotSession
                             var info = Windows.BuildWindowInfo(binding.Hwnd);
                             var bounds = info?.Bounds ?? new RectBox(0, 0, 1920, 1080);
                             var walk = Uia.InspectWindow(binding.Hwnd, bounds, 80, 12, expect.Text, 800);
+                            if (_protection != null && (walk.ClientUnavailable || walk.TimedOut))
+                                return new VerificationResult { Status = "unknown", Method = "uia_text_poll",
+                                    Detail = walk.ClientUnavailable ? "uia_client_unavailable" : "uia_timeout",
+                                    ElapsedMs = sw.ElapsedMilliseconds };
                             if (walk.Elements.Count > 0)
                                 return new VerificationResult { Status = "verified", Method = "uia_text_poll", Detail = $"Found text '{expect.Text}'", ElapsedMs = sw.ElapsedMilliseconds };
                             lastObserved = $"text '{expect.Text}' not found";
@@ -2243,33 +2311,6 @@ public sealed class PilotSession
             Detail = $"Timed out after {timeoutMs}ms (last observed: {lastObserved ?? "none"}).",
             ElapsedMs = sw.ElapsedMilliseconds
         };
-    }
-
-    private static AutomationElement? ResolveLiveUia(SnapshotCacheEntry ctx, UiElementInfo info, RectBox adjustedScreenBox)
-    {
-        if (ctx.LiveUiaByRef.TryGetValue(info.RefId, out var live))
-            return live;
-
-        if (!string.Equals(info.Source, "uia", StringComparison.OrdinalIgnoreCase))
-            return null;
-
-        try
-        {
-            return StaRunner.Run(() =>
-            {
-                var pt = new Point(adjustedScreenBox.CenterX, adjustedScreenBox.CenterY);
-                var el = AutomationElement.FromPoint(pt);
-                if (el == null) return null;
-                string ctName = el.Current.ControlType?.ProgrammaticName?.Replace("ControlType.", "") ?? "";
-                if (ctName.Equals(info.ControlType, StringComparison.OrdinalIgnoreCase))
-                    return el;
-                return null;
-            });
-        }
-        catch
-        {
-            return null;
-        }
     }
 
     private static (int screenX, int screenY) MapToScreen(int x, int y, string coordSpace, SnapshotCacheEntry? ctx, int deltaX, int deltaY)
@@ -2327,6 +2368,9 @@ public sealed class PilotSession
             Action = res.Action,
             Delivery = res.Delivery,
             VerificationStatus = res.Verification?.Status ?? "not_requested",
+            ForegroundImpact = res.ForegroundImpact,
+            MayHaveApplied = res.MayHaveApplied,
+            BackgroundEpoch = res.BackgroundEpoch,
             Success = res.Success,
             ErrorCode = res.ErrorCode,
             ElapsedMs = res.ElapsedMs

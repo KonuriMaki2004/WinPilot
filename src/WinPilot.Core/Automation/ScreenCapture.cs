@@ -52,6 +52,7 @@ public sealed class ScreenCapture : ICaptureBackend, IDisposable
         string mode = (options.PreferredMethod ?? "auto").ToLowerInvariant();
         if (mode == "bitblt")
         {
+            if (options.WindowOnly) throw new InvalidOperationException("Screen capture is disabled.");
             return CaptureRegion(new RectBox(winRect.Left, winRect.Top, winRect.Width, winRect.Height));
         }
 
@@ -89,6 +90,7 @@ public sealed class ScreenCapture : ICaptureBackend, IDisposable
         }
 
         // Last resort: screen region BitBlt (HUD remains invisible via WDA_EXCLUDEFROMCAPTURE)
+        if (options.WindowOnly) throw new InvalidOperationException("No valid window frame.");
         return CaptureRegion(new RectBox(winRect.Left, winRect.Top, winRect.Width, winRect.Height));
     }
 

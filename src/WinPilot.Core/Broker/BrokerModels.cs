@@ -1,3 +1,4 @@
+using WinPilot.Core.Automation;
 using WinPilot.Core.Models;
 
 namespace WinPilot.Core.Broker;
@@ -63,6 +64,8 @@ public sealed class BrokerRequest
     // Lease fields
     public string? LeaseId { get; set; }
     public long? LeaseEpoch { get; set; }
+    public WindowIdentity? BackgroundTarget { get; set; }
+    public long? BackgroundEpoch { get; set; }
     public long? CapturedUserInputEpoch { get; set; }
     public string? TargetHwndHex { get; set; }
     public int? TargetPid { get; set; }
@@ -105,6 +108,8 @@ public sealed class BrokerResponse
     public string? SessionId { get; set; }
     public string? LeaseId { get; set; }
     public long LeaseEpoch { get; set; }
+    public long? BackgroundEpoch { get; set; }
+    public long BackgroundRevision { get; set; }
     public long StateEpoch { get; set; }
     public long UserInputEpoch { get; set; }
     public long InputTag { get; set; }

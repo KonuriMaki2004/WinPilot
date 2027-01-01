@@ -42,10 +42,10 @@
   - 内置 **20 种显示语言**（简中、繁中、英、日、韩、西、法、德、葡、俄、意、越、泰、印尼、土、波、荷、乌、阿含 RTL、印地），默认**自动跟随 Antigravity 的语言设置**，并实时监听配置文件变更，切换语言无需重启。
   - 屏幕边缘环绕柔和慢速流动的蓝紫粉虹彩流光边框，搭配目标高亮框、星尘轨迹与点击波纹。
   - 通过 Win32 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 让悬浮提示**仅对人类肉眼可见，AI 看到的画面始终 100% 纯净无遮挡**。
-- **双光标独立输入引擎（零鼠标劫持优先）**：
-  - 在覆盖层绘制专属的**独立虚拟 AI 光标**，视觉上与你的实体鼠标完全解耦。
-  - **第一层（纯后台独立操作）**：优先使用 UI Automation 语义模式（`Invoke`、`Toggle`、`Select`、`Expand`、`Value`、`Scroll`）与子窗口 `HWND` 直发 `PostMessage`（`WM_LBUTTONDOWN`、`WM_MOUSEWHEEL`、`WM_CHAR`），**完全不移动你的实体鼠标、不抢焦点**。
-  - **第二层（原子级微接管）**：仅当 Chromium / Electron / Qt / DirectX 等自绘控件忽略后台消息（且未开启 `仅后台` 锁）时，自动记录实体鼠标位置，在 50ms 内完成硬件 `SendInput`（绕开中英文输入法干扰的 `KEYEVENTF_UNICODE` / 保留原剪贴板粘贴）并立刻归位鼠标。
+- **后台协作与前台输入**
+  - 想在前台继续写文档时，用 `winpilot mcp --background-window 0xHWND` 为每个 Agent 绑定一个窗口。[保护前台模式](plugin/BACKGROUND.md)只允许对已验证的文本框设值、触发按钮。不同应用可以并行写入，同一应用的写入由 Broker 串行协调。
+  - 普通 `background` 模式还可使用其他 UIA 模式和定向窗口消息。它们不移动系统指针，目标应用仍可能自行激活。
+  - 普通 `auto` 和 `foreground` 模式可申请独占租约使用真实桌面输入。用户接管时停止操作，放弃回拉焦点和指针。悬浮层上的虚拟光标只负责显示。
 - **混合视觉感知（WGC GPU 捕获 + Qt6/Electron 去噪 + 本地 OCR + 1:1 局部放大）**：
   - 面对 OpenGL / DirectX / 3D / Unity 或被遮挡的窗口时，自动升级到原生 **`Windows.Graphics.Capture` (WGC)**（Windows 11 下自动隐藏黄色捕获框）。
   - `CacheRequest` 加速的 UIA 遍历（`e1`、`e2`...），专门针对 Qt5/Qt6 与 Electron 做了布局容器去噪；当可交互控件稀少时自动启用系统离线 `Windows.Media.Ocr` 兜底（`o1`、`o2`...）。

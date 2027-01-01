@@ -142,7 +142,7 @@ public sealed class BrokerPipeServer : IDisposable
                 Win32.GetNamedPipeClientSessionId(rawHandle, out clientSessionId);
 
                 // Reject connections from a different Windows logon session
-                if (_expectedLogonSessionId != 0 && clientSessionId != 0 && clientSessionId != _expectedLogonSessionId)
+                if (clientPid == 0 || clientSessionId == 0 || clientSessionId != _expectedLogonSessionId)
                 {
                     return;
                 }
@@ -196,13 +196,16 @@ public sealed class BrokerPipeServer : IDisposable
         ref string? boundSessionId)
     {
         string type = (req.Type ?? string.Empty).Trim().ToLowerInvariant();
+        if (type is not ("register_session" or "get_status") &&
+            (boundSessionId == null || (req.SessionId != null && req.SessionId != boundSessionId)))
+            return new BrokerResponse { BrokerInstanceId = _broker.InstanceId, ErrorCode = "session_mismatch" };
         switch (type)
         {
             case "register_session":
             {
                 if (!string.IsNullOrWhiteSpace(boundSessionId))
                 {
-                    _broker.UnregisterSession(boundSessionId, "re_registered");
+                    return new BrokerResponse { BrokerInstanceId = _broker.InstanceId, ErrorCode = "session_already_bound" };
                 }
                 var reg = _broker.RegisterSession(
                     req.AgentName ?? "Gemini",
@@ -251,6 +254,16 @@ public sealed class BrokerPipeServer : IDisposable
                     InputTag = _broker.InputTag.ToInt64(),
                     Status = _broker.BuildStatusSnapshot()
                 };
+
+            case "bind_background":
+            case "acquire_background":
+            case "check_background":
+            case "begin_background_write":
+            case "finish_background_write":
+            case "release_background":
+            case "background_status":
+                req.Type = type;
+                return _broker.BackgroundCommand(boundSessionId, req);
 
             case "acquire_lease":
             {

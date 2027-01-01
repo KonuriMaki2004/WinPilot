@@ -3,6 +3,7 @@ namespace WinPilot.Core.Localization;
 public sealed record UiStrings
 {
     public required string Tag { get; init; }
+    public required ProtectionStrings Protection { get; init; }
     public bool IsRtl { get; init; }
 
     // Status pill headlines ({0} = agent name)
@@ -95,6 +96,9 @@ public static class WinPilotStrings
         ["en"] = new UiStrings
         {
             Tag = "en",
+            Protection = new("Protect foreground · bound windows only", "Protected", "Reading", "Preparing", "UIA Invoke",
+                "UIA Value", "App busy", "User control", "Minimized", "Dialog open",
+                "Closed", "Lease expired", "Blocked", "Unconfirmed", "Read again"),
             HeadlineActive = "{0} is using your PC",
             HeadlinePaused = "{0} is paused",
             HeadlineStopped = "{0} has stopped",
@@ -109,7 +113,7 @@ public static class WinPilotStrings
             BadgeStopped = "Stopped",
             BtnBgOnly = "BG Only",
             BtnBgOnlyActive = "BG Only ✓",
-            TooltipBgOnly = "Lock strict background mode — never moves your mouse or steals focus",
+            TooltipBgOnly = "Restrict WinPilot to background actions. The app may still activate itself.",
             BtnPause = "Pause",
             BtnResume = "Resume",
             BtnStop = "Stop",
@@ -140,6 +144,9 @@ public static class WinPilotStrings
         ["zh-Hans"] = new UiStrings
         {
             Tag = "zh-Hans",
+            Protection = new("保护前台 · 仅限已绑定窗口", "保护前台", "读取窗口", "准备操作", "UIA 按钮",
+                "UIA 设值", "等待应用", "用户接管", "已最小化", "等待处理弹窗",
+                "目标已关闭", "授权过期", "已拦截", "结果待核对", "等待重新观察"),
             HeadlineActive = "{0} 正在使用你的电脑",
             HeadlinePaused = "{0} 已暂停控制",
             HeadlineStopped = "{0} 已停止控制",
@@ -154,7 +161,7 @@ public static class WinPilotStrings
             BadgeStopped = "已停止",
             BtnBgOnly = "仅后台",
             BtnBgOnlyActive = "仅后台 ✓",
-            TooltipBgOnly = "锁定仅后台独立操作，绝不移动你的实体鼠标或抢焦点",
+            TooltipBgOnly = "限制 WinPilot 只发后台动作。目标程序仍可能自行激活。",
             BtnPause = "暂停",
             BtnResume = "继续",
             BtnStop = "停止",
@@ -185,6 +192,9 @@ public static class WinPilotStrings
         ["zh-Hant"] = new UiStrings
         {
             Tag = "zh-Hant",
+            Protection = new("保護前景 · 僅限已綁定視窗", "保護前景", "讀取視窗", "準備操作", "UIA 按鈕",
+                "UIA 設值", "等待應用程式", "使用者接手", "已最小化", "等待處理對話框",
+                "視窗已關閉", "授權過期", "已攔截", "結果待核對", "等待重新觀察"),
             HeadlineActive = "{0} 正在使用你的電腦",
             HeadlinePaused = "{0} 已暫停控制",
             HeadlineStopped = "{0} 已停止控制",
@@ -199,7 +209,7 @@ public static class WinPilotStrings
             BadgeStopped = "已停止",
             BtnBgOnly = "僅背景",
             BtnBgOnlyActive = "僅背景 ✓",
-            TooltipBgOnly = "鎖定僅背景獨立操作，絕不移動你的實體滑鼠或搶焦點",
+            TooltipBgOnly = "限制 WinPilot 只執行背景操作。目標程式仍可能自行啟用。",
             BtnPause = "暫停",
             BtnResume = "繼續",
             BtnStop = "停止",
@@ -230,6 +240,9 @@ public static class WinPilotStrings
         ["ja"] = new UiStrings
         {
             Tag = "ja",
+            Protection = new("前面を保護 · 指定ウィンドウのみ", "保護中", "読み取り中", "準備中", "UIA ボタン",
+                "UIA 値設定", "使用中", "ユーザー操作中", "最小化", "ダイアログ表示中",
+                "終了", "権限失効", "ブロック", "結果未確認", "再取得が必要"),
             HeadlineActive = "{0} があなたのPCを操作中",
             HeadlinePaused = "{0} の操作を一時停止中",
             HeadlineStopped = "{0} の操作を停止しました",
@@ -244,7 +257,7 @@ public static class WinPilotStrings
             BadgeStopped = "停止済み",
             BtnBgOnly = "背景のみ",
             BtnBgOnlyActive = "背景のみ ✓",
-            TooltipBgOnly = "完全バックグラウンド操作に固定し、マウスやフォーカスを奪いません",
+            TooltipBgOnly = "バックグラウンド操作に制限します。アプリ自体が前面に出る場合があります。",
             BtnPause = "一時停止",
             BtnResume = "再開",
             BtnStop = "停止",
@@ -275,6 +288,9 @@ public static class WinPilotStrings
         ["ko"] = new UiStrings
         {
             Tag = "ko",
+            Protection = new("전경 보호 · 지정한 창만 사용", "보호 중", "읽는 중", "준비 중", "UIA 버튼",
+                "UIA 값 설정", "앱 사용 중", "사용자 제어", "최소화됨", "대화 상자 열림",
+                "닫힘", "권한 만료", "차단됨", "결과 미확인", "다시 읽기"),
             HeadlineActive = "{0} — PC 제어 중",
             HeadlinePaused = "{0} 일시 중지됨",
             HeadlineStopped = "{0} 중지됨",
@@ -289,7 +305,7 @@ public static class WinPilotStrings
             BadgeStopped = "중지됨",
             BtnBgOnly = "백그라운드",
             BtnBgOnlyActive = "백그라운드 ✓",
-            TooltipBgOnly = "백그라운드 전용 모드 고정 — 실제 마우스나 포커스를 건드리지 않음",
+            TooltipBgOnly = "백그라운드 작업만 허용합니다. 앱이 스스로 활성화될 수 있습니다.",
             BtnPause = "일시 중지",
             BtnResume = "재개",
             BtnStop = "중지",
@@ -320,6 +336,9 @@ public static class WinPilotStrings
         ["es"] = new UiStrings
         {
             Tag = "es",
+            Protection = new("Proteger el primer plano · solo ventanas vinculadas", "Protegida", "Leyendo", "Preparando", "UIA Invocar",
+                "UIA Valor", "App ocupada", "Control manual", "Minimizada", "Diálogo abierto",
+                "Cerrada", "Permiso vencido", "Bloqueado", "Sin confirmar", "Volver a leer"),
             HeadlineActive = "{0} está usando tu PC",
             HeadlinePaused = "{0} está en pausa",
             HeadlineStopped = "{0} se ha detenido",
@@ -334,7 +353,7 @@ public static class WinPilotStrings
             BadgeStopped = "Detenido",
             BtnBgOnly = "2.º plano",
             BtnBgOnlyActive = "2.º plano ✓",
-            TooltipBgOnly = "Solo en segundo plano — sin mover tu ratón ni robar el foco",
+            TooltipBgOnly = "Limita las acciones al segundo plano. La aplicación puede activarse por sí sola.",
             BtnPause = "Pausar",
             BtnResume = "Reanudar",
             BtnStop = "Detener",
@@ -365,6 +384,9 @@ public static class WinPilotStrings
         ["fr"] = new UiStrings
         {
             Tag = "fr",
+            Protection = new("Premier plan protégé · fenêtres liées uniquement", "Protégée", "Lecture", "Préparation", "UIA Action",
+                "UIA Valeur", "Appli occupée", "Contrôle manuel", "Réduite", "Dialogue ouvert",
+                "Fermée", "Accès expiré", "Bloqué", "Non confirmé", "Relire"),
             HeadlineActive = "{0} utilise votre PC",
             HeadlinePaused = "{0} est en pause",
             HeadlineStopped = "{0} s'est arrêté",
@@ -379,7 +401,7 @@ public static class WinPilotStrings
             BadgeStopped = "Arrêté",
             BtnBgOnly = "Arrière-plan",
             BtnBgOnlyActive = "Arrière-plan ✓",
-            TooltipBgOnly = "Verrouiller en arrière-plan uniquement — sans bouger votre souris",
+            TooltipBgOnly = "Limiter les actions à l’arrière-plan. L’application peut s’activer elle-même.",
             BtnPause = "Pause",
             BtnResume = "Reprendre",
             BtnStop = "Arrêter",
@@ -410,6 +432,9 @@ public static class WinPilotStrings
         ["de"] = new UiStrings
         {
             Tag = "de",
+            Protection = new("Vordergrund schützen · nur gebundene Fenster", "Geschützt", "Lesen", "Vorbereiten", "UIA Aufruf",
+                "UIA Wert", "App belegt", "Manuell", "Minimiert", "Dialog offen",
+                "Geschlossen", "Zeit abgelaufen", "Blockiert", "Unbestätigt", "Neu einlesen"),
             HeadlineActive = "{0} verwendet deinen PC",
             HeadlinePaused = "{0} ist pausiert",
             HeadlineStopped = "{0} wurde gestoppt",
@@ -424,7 +449,7 @@ public static class WinPilotStrings
             BadgeStopped = "Gestoppt",
             BtnBgOnly = "Hintergrund",
             BtnBgOnlyActive = "Hintergrund ✓",
-            TooltipBgOnly = "Nur Hintergrundmodus — bewegt weder Maus noch Fokus",
+            TooltipBgOnly = "Nur Hintergrundaktionen zulassen. Die App kann sich selbst aktivieren.",
             BtnPause = "Pause",
             BtnResume = "Fortsetzen",
             BtnStop = "Stopp",
@@ -455,6 +480,9 @@ public static class WinPilotStrings
         ["pt"] = new UiStrings
         {
             Tag = "pt",
+            Protection = new("Proteger primeiro plano · só janelas vinculadas", "Protegida", "Lendo", "Preparando", "UIA Ação",
+                "UIA Valor", "App ocupado", "Controle manual", "Minimizada", "Diálogo aberto",
+                "Fechada", "Acesso expirado", "Bloqueado", "Sem confirmação", "Ler de novo"),
             HeadlineActive = "{0} está usando seu PC",
             HeadlinePaused = "{0} está em pausa",
             HeadlineStopped = "{0} parou",
@@ -469,7 +497,7 @@ public static class WinPilotStrings
             BadgeStopped = "Parado",
             BtnBgOnly = "2.º plano",
             BtnBgOnlyActive = "2.º plano ✓",
-            TooltipBgOnly = "Travar apenas em segundo plano — sem mover seu mouse",
+            TooltipBgOnly = "Limitar as ações ao segundo plano. O aplicativo pode se ativar sozinho.",
             BtnPause = "Pausar",
             BtnResume = "Retomar",
             BtnStop = "Parar",
@@ -500,6 +528,9 @@ public static class WinPilotStrings
         ["ru"] = new UiStrings
         {
             Tag = "ru",
+            Protection = new("Защита активного окна · только выбранные окна", "Защищено", "Чтение", "Подготовка", "UIA Вызов",
+                "UIA Значение", "Занято", "Ручной режим", "Свёрнуто", "Открыт диалог",
+                "Закрыто", "Срок истёк", "Блокировка", "Не проверено", "Обновить"),
             HeadlineActive = "{0} использует ваш ПК",
             HeadlinePaused = "{0} на паузе",
             HeadlineStopped = "{0} остановлен",
@@ -514,7 +545,7 @@ public static class WinPilotStrings
             BadgeStopped = "Остановлен",
             BtnBgOnly = "Только фон",
             BtnBgOnlyActive = "Только фон ✓",
-            TooltipBgOnly = "Только фоновый режим — не трогает вашу мышь и фокус",
+            TooltipBgOnly = "Разрешить только фоновые действия. Приложение может активироваться само.",
             BtnPause = "Пауза",
             BtnResume = "Продолжить",
             BtnStop = "Стоп",
@@ -545,6 +576,9 @@ public static class WinPilotStrings
         ["it"] = new UiStrings
         {
             Tag = "it",
+            Protection = new("Proteggi il primo piano · solo finestre associate", "Protetta", "Lettura", "Preparazione", "UIA Azione",
+                "UIA Valore", "App occupata", "Controllo utente", "Ridotta", "Dialogo aperto",
+                "Chiusa", "Accesso scaduto", "Bloccato", "Da verificare", "Rileggi"),
             HeadlineActive = "{0} sta usando il tuo PC",
             HeadlinePaused = "{0} è in pausa",
             HeadlineStopped = "{0} si è fermato",
@@ -559,7 +593,7 @@ public static class WinPilotStrings
             BadgeStopped = "Fermato",
             BtnBgOnly = "Solo BG",
             BtnBgOnlyActive = "Solo BG ✓",
-            TooltipBgOnly = "Blocca in background — non sposta il mouse né cambia focus",
+            TooltipBgOnly = "Consenti solo operazioni in background. L’app può attivarsi autonomamente.",
             BtnPause = "Pausa",
             BtnResume = "Riprendi",
             BtnStop = "Stop",
@@ -590,6 +624,9 @@ public static class WinPilotStrings
         ["vi"] = new UiStrings
         {
             Tag = "vi",
+            Protection = new("Bảo vệ cửa sổ trước · chỉ cửa sổ đã gắn", "Được bảo vệ", "Đang đọc", "Đang chuẩn bị", "UIA Nút",
+                "UIA Giá trị", "Ứng dụng bận", "Điều khiển tay", "Thu nhỏ", "Có hộp thoại",
+                "Đã đóng", "Hết hạn", "Bị chặn", "Chưa xác nhận", "Đọc lại"),
             HeadlineActive = "{0} đang sử dụng máy tính của bạn",
             HeadlinePaused = "{0} đang tạm dừng",
             HeadlineStopped = "{0} đã dừng",
@@ -604,7 +641,7 @@ public static class WinPilotStrings
             BadgeStopped = "Đã dừng",
             BtnBgOnly = "Chỉ nền",
             BtnBgOnlyActive = "Chỉ nền ✓",
-            TooltipBgOnly = "Khóa chế độ chạy nền — không bao giờ di chuyển chuột thật",
+            TooltipBgOnly = "Chỉ cho phép thao tác nền. Ứng dụng vẫn có thể tự kích hoạt.",
             BtnPause = "Tạm dừng",
             BtnResume = "Tiếp tục",
             BtnStop = "Dừng",
@@ -635,6 +672,9 @@ public static class WinPilotStrings
         ["th"] = new UiStrings
         {
             Tag = "th",
+            Protection = new("ป้องกันหน้าต่างด้านหน้า · เฉพาะหน้าต่างที่ผูกไว้", "ป้องกันอยู่", "กำลังอ่าน", "เตรียมพร้อม", "UIA ปุ่ม",
+                "UIA ค่า", "แอปไม่ว่าง", "ผู้ใช้ควบคุม", "ย่อไว้", "มีกล่องโต้ตอบ",
+                "ปิดแล้ว", "สิทธิ์หมดอายุ", "ถูกบล็อก", "ยังไม่ยืนยัน", "อ่านใหม่"),
             HeadlineActive = "{0} กำลังใช้งานพีซีของคุณ",
             HeadlinePaused = "{0} หยุดชั่วคราว",
             HeadlineStopped = "{0} หยุดทำงานแล้ว",
@@ -649,7 +689,7 @@ public static class WinPilotStrings
             BadgeStopped = "หยุดแล้ว",
             BtnBgOnly = "พื้นหลัง",
             BtnBgOnlyActive = "พื้นหลัง ✓",
-            TooltipBgOnly = "ล็อกเฉพาะพื้นหลัง — ไม่ขยับเมาส์จริงหรือแย่งโฟกัส",
+            TooltipBgOnly = "อนุญาตเฉพาะงานเบื้องหลัง แอปอาจเปิดใช้งานตัวเองได้",
             BtnPause = "พัก",
             BtnResume = "ทำต่อ",
             BtnStop = "หยุด",
@@ -680,6 +720,9 @@ public static class WinPilotStrings
         ["id"] = new UiStrings
         {
             Tag = "id",
+            Protection = new("Lindungi jendela depan · hanya jendela terikat", "Dilindungi", "Membaca", "Bersiap", "UIA Tombol",
+                "UIA Nilai", "Aplikasi sibuk", "Kendali pengguna", "Dikecilkan", "Dialog terbuka",
+                "Ditutup", "Izin habis", "Diblokir", "Belum pasti", "Baca ulang"),
             HeadlineActive = "{0} sedang menggunakan PC Anda",
             HeadlinePaused = "{0} dijeda",
             HeadlineStopped = "{0} dihentikan",
@@ -694,7 +737,7 @@ public static class WinPilotStrings
             BadgeStopped = "Dihentikan",
             BtnBgOnly = "Latar saja",
             BtnBgOnlyActive = "Latar saja ✓",
-            TooltipBgOnly = "Kunci mode latar belakang — tidak menggerakkan mouse Anda",
+            TooltipBgOnly = "Batasi tindakan di latar belakang. Aplikasi dapat aktif sendiri.",
             BtnPause = "Jeda",
             BtnResume = "Lanjut",
             BtnStop = "Berhenti",
@@ -725,6 +768,9 @@ public static class WinPilotStrings
         ["tr"] = new UiStrings
         {
             Tag = "tr",
+            Protection = new("Ön planı koru · yalnızca bağlı pencereler", "Korumalı", "Okunuyor", "Hazırlanıyor", "UIA Eylem",
+                "UIA Değer", "Uygulama meşgul", "Kullanıcıda", "Küçültüldü", "İletişim kutusu",
+                "Kapalı", "Süre doldu", "Engellendi", "Doğrulanmadı", "Yeniden oku"),
             HeadlineActive = "{0} bilgisayarınızı kullanıyor",
             HeadlinePaused = "{0} duraklatıldı",
             HeadlineStopped = "{0} durduruldu",
@@ -739,7 +785,7 @@ public static class WinPilotStrings
             BadgeStopped = "Durduruldu",
             BtnBgOnly = "Yalnızca AP",
             BtnBgOnlyActive = "Yalnızca AP ✓",
-            TooltipBgOnly = "Yalnızca arka plan modu — farenizi hareket ettirmez",
+            TooltipBgOnly = "Yalnızca arka plan işlemlerine izin ver. Uygulama kendiliğinden etkinleşebilir.",
             BtnPause = "Duraklat",
             BtnResume = "Devam",
             BtnStop = "Durdur",
@@ -770,6 +816,9 @@ public static class WinPilotStrings
         ["pl"] = new UiStrings
         {
             Tag = "pl",
+            Protection = new("Ochrona pierwszego planu · tylko powiązane okna", "Chronione", "Odczyt", "Przygotowanie", "UIA Akcja",
+                "UIA Wartość", "Aplikacja zajęta", "Tryb ręczny", "Zminimalizowano", "Okno dialogowe",
+                "Zamknięto", "Dostęp wygasł", "Zablokowano", "Do weryfikacji", "Odczytaj ponownie"),
             HeadlineActive = "{0} używa Twojego komputera",
             HeadlinePaused = "{0} wstrzymany",
             HeadlineStopped = "{0} zatrzymany",
@@ -784,7 +833,7 @@ public static class WinPilotStrings
             BadgeStopped = "Zatrzymany",
             BtnBgOnly = "Tylko tło",
             BtnBgOnlyActive = "Tylko tło ✓",
-            TooltipBgOnly = "Tylko tryb w tle — nie rusza myszy ani fokusu",
+            TooltipBgOnly = "Zezwól tylko na działania w tle. Aplikacja może uaktywnić się sama.",
             BtnPause = "Pauza",
             BtnResume = "Wznów",
             BtnStop = "Stop",
@@ -815,6 +864,9 @@ public static class WinPilotStrings
         ["nl"] = new UiStrings
         {
             Tag = "nl",
+            Protection = new("Voorgrond beschermen · alleen gekoppelde vensters", "Beschermd", "Lezen", "Voorbereiden", "UIA Actie",
+                "UIA Waarde", "App bezig", "Handmatig", "Geminimaliseerd", "Dialoog open",
+                "Gesloten", "Verlopen", "Geblokkeerd", "Onbevestigd", "Opnieuw lezen"),
             HeadlineActive = "{0} gebruikt je pc",
             HeadlinePaused = "{0} is gepauzeerd",
             HeadlineStopped = "{0} is gestopt",
@@ -829,7 +881,7 @@ public static class WinPilotStrings
             BadgeStopped = "Gestopt",
             BtnBgOnly = "Alleen BG",
             BtnBgOnlyActive = "Alleen BG ✓",
-            TooltipBgOnly = "Alleen achtergrondmodus — verplaatst nooit je muis",
+            TooltipBgOnly = "Alleen achtergrondacties toestaan. De app kan zichzelf activeren.",
             BtnPause = "Pauze",
             BtnResume = "Hervatten",
             BtnStop = "Stop",
@@ -860,6 +912,9 @@ public static class WinPilotStrings
         ["uk"] = new UiStrings
         {
             Tag = "uk",
+            Protection = new("Захист активного вікна · лише прив’язані вікна", "Захищено", "Читання", "Підготовка", "UIA Виклик",
+                "UIA Значення", "Зайнято", "Ручне керування", "Згорнуто", "Відкрито діалог",
+                "Закрито", "Час вичерпано", "Заблоковано", "Не підтверджено", "Оновити"),
             HeadlineActive = "{0} використовує ваш ПК",
             HeadlinePaused = "{0} на паузі",
             HeadlineStopped = "{0} зупинено",
@@ -874,7 +929,7 @@ public static class WinPilotStrings
             BadgeStopped = "Зупинено",
             BtnBgOnly = "Лише фон",
             BtnBgOnlyActive = "Лише фон ✓",
-            TooltipBgOnly = "Лише фоновий режим — не рухає вашу мишу та фокус",
+            TooltipBgOnly = "Лише фонові дії. Програма може активуватися самостійно.",
             BtnPause = "Пауза",
             BtnResume = "Продовжити",
             BtnStop = "Стоп",
@@ -905,6 +960,9 @@ public static class WinPilotStrings
         ["ar"] = new UiStrings
         {
             Tag = "ar",
+            Protection = new("حماية النافذة الأمامية · النوافذ المرتبطة فقط", "محمي", "قراءة", "تحضير", "زر UIA",
+                "قيمة UIA", "التطبيق مشغول", "تحكم المستخدم", "مصغرة", "مربع حوار مفتوح",
+                "مغلقة", "انتهى الإذن", "محظور", "غير مؤكد", "إعادة القراءة"),
             IsRtl = true,
             HeadlineActive = "{0} يستخدم جهازك الآن",
             HeadlinePaused = "{0} متوقف مؤقتاً",
@@ -920,7 +978,7 @@ public static class WinPilotStrings
             BadgeStopped = "متوقف",
             BtnBgOnly = "خلفية فقط",
             BtnBgOnlyActive = "خلفية فقط ✓",
-            TooltipBgOnly = "وضع الخلفية فقط — لا يحرك الماوس الفعلي أو يسرق التركيز",
+            TooltipBgOnly = "السماح بإجراءات الخلفية فقط. قد ينشط التطبيق من تلقاء نفسه.",
             BtnPause = "إيقاف مؤقت",
             BtnResume = "متابعة",
             BtnStop = "إيقاف",
@@ -951,6 +1009,9 @@ public static class WinPilotStrings
         ["hi"] = new UiStrings
         {
             Tag = "hi",
+            Protection = new("अग्रभूमि सुरक्षित · केवल जुड़ी विंडो", "सुरक्षित", "पढ़ रहे हैं", "तैयारी", "UIA बटन",
+                "UIA मान", "ऐप व्यस्त", "उपयोगकर्ता नियंत्रण", "छोटी की गई", "संवाद खुला",
+                "बंद", "समय समाप्त", "रोका गया", "अपुष्ट", "फिर पढ़ें"),
             HeadlineActive = "{0} आपके पीसी का उपयोग कर रहा है",
             HeadlinePaused = "{0} रुका हुआ है",
             HeadlineStopped = "{0} बंद हो गया है",
@@ -965,7 +1026,7 @@ public static class WinPilotStrings
             BadgeStopped = "बंद",
             BtnBgOnly = "केवल BG",
             BtnBgOnlyActive = "केवल BG ✓",
-            TooltipBgOnly = "केवल बैकग्राउंड मोड — आपका माउस या फोकस नहीं हिलाएगा",
+            TooltipBgOnly = "केवल बैकग्राउंड में काम करें। ऐप अपने आप सक्रिय हो सकता है।",
             BtnPause = "रोकें",
             BtnResume = "जारी रखें",
             BtnStop = "बंद करें",

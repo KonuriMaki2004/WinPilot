@@ -11,7 +11,18 @@ description: >-
 
 Use **WinPilot** to inspect and operate Windows desktop applications reliably without fighting the user's physical mouse. Prefer programmatic paths (shell, filesystem, git, APIs, browser subagent for web pages) when sufficient; use WinPilot whenever real Windows GUI control is needed.
 
-## Core Loop
+## Protected sessions take priority
+
+When initialization names a protected window, or `winpilot_hud(command="status")` returns `protectedWindow`, stay on that exact binding. Only the user selects a window by launching `winpilot mcp --background-window 0xHWND`. Read the [protocol and recovery guide](../../BACKGROUND.md).
+
+1. Use `winpilot_snapshot(includeScreenshot=false, includeOcr="never")` for a UIA-only read. Omit `window`. Only use the returned `snapshotId` and `e*` refs from this session.
+2. For an approved Edit, supply literal `text` and `textMode="replace"` or `"append"`. For an approved Button, use `winpilot_click` with an observable `expect`. Without one, an Invoke only confirms dispatch. Observe again before writing.
+3. Keep a batch under three seconds. Only type, click and wait are available. For text-only workflows pass `snapshotAfter=false` and issue a separate UIA-only snapshot.
+4. Stop on interference, a pause, an invalid session or an unknown result. Report possible effects when `mayHaveApplied` is true. Never replay a batch or switch to the ordinary tools, CLI, a different target or real input to bypass a refusal. The protected HUD accepts status, pause and stop only.
+
+The following workflow and CLI examples apply to ordinary sessions. All sessions must respect user controls and authorization.
+
+## Ordinary session loop
 
 1. **Discover windows** (when target HWND/process is unknown):
    - MCP: `winpilot_list_windows`
@@ -31,20 +42,20 @@ Use **WinPilot** to inspect and operate Windows desktop applications reliably wi
 5. **Wrap up cleanly**:
    - Call `winpilot_hud(command="hide")` when the desktop workflow is fully done (or let the 45s idle timer hide the HUD automatically).
 
-## Independent Dual-Cursor & Input Modes
+## Virtual cursor and ordinary input modes
 
 WinPilot keeps an **independent Virtual AI Cursor** on the overlay while minimizing disruption to the user's physical mouse:
 
 - **`mode: "auto"` (default)**:
-  1. Tries pure background **UIA Patterns** (`Invoke`, `Toggle`, `Select`, `Expand`, `Value`, `Scroll`) — zero cursor movement, zero focus steal.
-  2. Tries direct **Child-HWND `PostMessage`** for Win32/classic windows — zero cursor movement, zero focus steal.
-  3. Only when Chromium/Electron/DirectX/custom UI requires hardware input (and the user hasn't toggled **`仅后台`** lock on the HUD), performs a sub-50ms atomic `SendInput` pulse and **immediately restores the user's physical cursor**.
-- **`mode: "background"`**: Strict no-mouse-hijack mode. Never moves the user's physical mouse or steals focus.
+  1. Tries UIA patterns with automatic focusing disabled.
+  2. Can use direct child-window messages for classic controls.
+  3. Can request foreground input when permitted. Restoration is skipped when the user takes over.
+- **`mode: "background"`** avoids real pointer movement and automatic foreground fallback. A target application may still activate itself. Only a user-bound protected session restricts the available actions and the observation scope.
 - **`mode: "foreground"`**: Explicit foreground control when requested (e.g., complex drag-and-drop or multi-key global chords).
 
 ## Typing & Chinese / Unicode Safety
 
-- `winpilot_type` automatically uses UIA `ValuePattern` (with staged 15/45/100ms exact-delta readback and seamless Tier 2 fallback in `auto` mode), background `WM_CHAR`, tagged chunked `SendInput(KEYEVENTF_UNICODE)`, or clipboard-preserving paste (`Ctrl+V` with original clipboard restored) so Chinese/Unicode text lands cleanly regardless of active IME state.
+- Ordinary `winpilot_type` can use UIA `ValuePattern` (staged readback at roughly 15, 50, 110 and 180 ms), background `WM_CHAR`, tagged Unicode input or clipboard paste. Check the resulting text before submitting.
 - For multi-line text in chat/Electron editors, `newlinePolicy: "preserve"` (default) safely emits **`Shift+Enter`** for embedded `\n` so drafts are never accidentally submitted (use `pressEnter: true` to submit explicitly).
 - Use `textMode` (`"insert"` | `"replace"` | `"append"`) for exact delta readback verification.
 

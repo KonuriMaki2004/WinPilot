@@ -159,8 +159,9 @@
                     Click="StopBtn_Click" />
         </StackPanel>
 
-        <!-- Multi-Agent Live Strip (auto-visible when >= 2 agents are connected via Broker v2) -->
-        <StackPanel x:Name="AgentSessionsPanel"
+        <!-- Keep the bound target and its pause button visible even for a single agent. -->
+        <WrapPanel x:Name="AgentSessionsPanel"
+                    MaxWidth="650"
                     Orientation="Horizontal"
                     Margin="28,6,4,0"
                     Visibility="Collapsed" />

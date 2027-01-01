@@ -11,7 +11,7 @@ namespace WinPilot.Core.Broker;
 /// Independent of WPF Dispatcher: owns Session Registry, Desktop Exclusive Lease Arbitration,
 /// Monotonic LeaseEpoch, User Safety Locks, OS-Handle Orphan Reclamation, and Serialized Execution Gate.
 /// </summary>
-public sealed class WinPilotBroker : IDisposable
+public sealed partial class WinPilotBroker : IDisposable
 {
     private sealed class AgentSessionRecord
     {
@@ -27,6 +27,11 @@ public sealed class WinPilotBroker : IDisposable
         public string ActionText { get; set; } = string.Empty;
         public bool UserPaused { get; set; }
         public bool ModelPaused { get; set; }
+        public WindowIdentity? ProtectedTarget { get; set; }
+        public string? ProtectedApplication { get; set; }
+        public BackgroundLease? Writer { get; set; }
+        public string? BackgroundState { get; set; }
+        public long BackgroundRevision { get; set; }
         public SafeWaitHandle? ProcessWaitHandle { get; set; }
         public RegisteredWaitHandle? RegisteredExitWait { get; set; }
         public EventWaitHandle? ProcessExitSignal { get; set; }
@@ -88,13 +93,15 @@ public sealed class WinPilotBroker : IDisposable
         bool enableWatchdog = true,
         AuditLogger? auditLogger = null,
         Func<long>? monotonicMsProvider = null,
-        Func<IntPtr, int, bool>? isWindowAlive = null)
+        Func<IntPtr, int, bool>? isWindowAlive = null,
+        Func<WindowIdentity, string?>? backgroundApplication = null)
     {
         InstanceId = Guid.NewGuid().ToString("N")[..12];
         _ownership = ownership ?? new InputOwnershipMonitor(startHooks: false);
         _utcNow = utcNowProvider ?? (() => DateTime.UtcNow);
         _monoMsProvider = monotonicMsProvider ?? (() => Environment.TickCount64);
         _isWindowAlive = isWindowAlive;
+        _backgroundApplication = backgroundApplication ?? IdentifyApplication;
         Audit = auditLogger ?? new AuditLogger();
 
         if (enableWatchdog)
@@ -146,6 +153,7 @@ public sealed class WinPilotBroker : IDisposable
             else
             {
                 _userPaused = true;
+                RevokeWritersLocked("paused_by_user");
                 RevokeActiveLeaseLocked("paused_by_user");
             }
         }
@@ -159,6 +167,7 @@ public sealed class WinPilotBroker : IDisposable
             _stateEpoch++;
             _userStopped = true;
             _userPaused = true;
+            RevokeWritersLocked("stopped_by_user");
             RevokeActiveLeaseLocked("stopped_by_user");
         }
         NotifyStateChanged();
@@ -190,6 +199,7 @@ public sealed class WinPilotBroker : IDisposable
             if (!_sessions.TryGetValue(sessionId, out var rec)) return;
             _stateEpoch++;
             rec.UserPaused = !rec.UserPaused;
+            if (rec.UserPaused) RevokeWriterLocked(rec, "agent_paused_by_user");
             if (!rec.UserPaused) rec.ModelPaused = false;
             if (rec.UserPaused && _activeLease?.SessionId == sessionId)
             {
@@ -209,12 +219,14 @@ public sealed class WinPilotBroker : IDisposable
             if (!string.IsNullOrWhiteSpace(sessionId) && _sessions.TryGetValue(sessionId, out var rec))
             {
                 rec.ModelPaused = true;
+                RevokeWriterLocked(rec, "agent_paused");
                 if (_activeLease?.SessionId == sessionId)
                     RevokeActiveLeaseLocked("agent_paused");
             }
             else
             {
                 _modelPaused = true;
+                RevokeWritersLocked("paused");
                 RevokeActiveLeaseLocked("paused");
             }
         }
@@ -256,6 +268,7 @@ public sealed class WinPilotBroker : IDisposable
             _stateEpoch++;
             _modelStopped = true;
             _modelPaused = true;
+            RevokeWritersLocked("stopped");
             RevokeActiveLeaseLocked("stopped");
         }
         NotifyStateChanged();
@@ -401,6 +414,7 @@ public sealed class WinPilotBroker : IDisposable
         {
             if (_sessions.Remove(sessionId, out removed))
             {
+                DropWriterLocked(removed);
                 changed = true;
                 _stateEpoch++;
             }
@@ -458,6 +472,11 @@ public sealed class WinPilotBroker : IDisposable
                 return Reject("session_expired", $"Session '{sessionId}' is not active.");
             if (session.UserPaused || session.ModelPaused)
                 return Reject("paused_by_user", $"Agent '{session.AgentName}' is paused.");
+
+            if (session.ProtectedTarget != null)
+                return Reject("protected_background", "A window-bound background session cannot acquire the desktop.");
+            if (_sessions.Values.Any(s => s.Writer != null))
+                return Reject("target_busy", "Wait for active background writes to finish.");
 
             if (_activeLease != null)
             {
@@ -721,6 +740,9 @@ public sealed class WinPilotBroker : IDisposable
                 Paused = s.UserPaused || s.ModelPaused || EffectivePausedLocked(),
                 UserPaused = s.UserPaused || _userPaused,
                 HoldsLease = _activeLease?.SessionId == s.SessionId,
+                ProtectedWindow = s.ProtectedTarget?.HwndHex,
+                BackgroundState = s.BackgroundState,
+                BackgroundRevision = s.BackgroundRevision,
                 ActionText = s.ActionText,
                 LastSeenUtc = s.LastHeartbeatUtc
             })
@@ -767,6 +789,7 @@ public sealed class WinPilotBroker : IDisposable
             Language = language,
             LanguageSource = languageSource,
             ActiveLease = leaseSummary,
+            SupportsBackgroundProtection = true,
             Sessions = activeSessions.Count > 0 ? activeSessions : null
         };
     }
@@ -784,6 +807,11 @@ public sealed class WinPilotBroker : IDisposable
         List<AgentSessionRecord>? dead = null;
         foreach (var s in _sessions.Values)
         {
+            if (s.Writer is { Revoked: false } writer && nowMono >= writer.ExpiresMs)
+            {
+                RevokeWriterLocked(s, "lease_expired");
+                changed = true;
+            }
             if ((nowMono - s.LastHeartbeatMonoMs) > BrokerIpcConstants.DefaultSessionTtlMs)
             {
                 dead ??= new List<AgentSessionRecord>();
@@ -796,6 +824,7 @@ public sealed class WinPilotBroker : IDisposable
             foreach (var s in dead)
             {
                 _sessions.Remove(s.SessionId);
+                DropWriterLocked(s);
                 if (_activeLease?.SessionId == s.SessionId)
                     RevokeActiveLeaseLocked("session_timeout");
                 DisposeSessionWatchers(s);

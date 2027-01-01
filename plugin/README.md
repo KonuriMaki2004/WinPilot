@@ -1,5 +1,7 @@
 # WinPilot Antigravity Plugin
 
+For an MCP session that protects foreground work, see [Window-bound background operation](BACKGROUND.md). The bundled default configuration starts an ordinary session with access to foreground input.
+
 This plugin equips Antigravity with **WinPilot** — a Windows-native Computer Use engine with:
 
 - Live smoked-glass HUD capsule (**20 languages**, automatically following Antigravity's display language with live hot-reload) & calm flowing screen aura (`WDA_EXCLUDEFROMCAPTURE`, invisible to AI screenshots)

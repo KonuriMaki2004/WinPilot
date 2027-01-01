@@ -191,8 +191,9 @@ public sealed class BrokerClient : IDisposable
             }
 
             var resp = JsonSerializer.Deserialize<BrokerResponse>(line, JsonOpts);
-            if (resp == null || string.IsNullOrWhiteSpace(resp.BrokerInstanceId))
+            if (resp == null || string.IsNullOrWhiteSpace(resp.BrokerInstanceId) || resp.RequestId != req.RequestId)
             {
+                DisconnectLocked();
                 return null;
             }
             return resp;

@@ -25,6 +25,9 @@ public sealed record AuditEvent
     public required string Action { get; init; }
     public required string Delivery { get; init; }
     public required string VerificationStatus { get; init; }
+    public string? ForegroundImpact { get; init; }
+    public bool? MayHaveApplied { get; init; }
+    public long? BackgroundEpoch { get; init; }
     public bool Success { get; init; }
     public string? ErrorCode { get; init; }
     public long ElapsedMs { get; init; }
@@ -46,7 +49,7 @@ public sealed class AuditLogger
     };
 
     private static long _actionSeq;
-    private readonly object _writeLock = new();
+    private static readonly string WriterId = Guid.NewGuid().ToString("N")[..14];
     private readonly string _logPath;
 
     public AuditLogger(string? logPath = null)
@@ -68,7 +71,7 @@ public sealed class AuditLogger
     }
 
     public static string NextActionId()
-        => $"act_{Interlocked.Increment(ref _actionSeq):D6}";
+        => $"act_{WriterId}_{Interlocked.Increment(ref _actionSeq):D6}";
 
     public void Record(AuditEvent evt)
     {
@@ -85,14 +88,20 @@ public sealed class AuditLogger
             TargetProcess = SanitizeToken(evt.TargetProcess, 64),
             Action = SanitizeToken(evt.Action, 32) ?? "unknown",
             Delivery = SanitizeToken(evt.Delivery, 48) ?? "unknown",
+            ForegroundImpact = SanitizeToken(evt.ForegroundImpact, 32),
             VerificationStatus = SanitizeToken(evt.VerificationStatus, 24) ?? "not_requested",
             ErrorCode = SanitizeToken(evt.ErrorCode, 48)
         };
 
         string line = JsonSerializer.Serialize(clean, JsonOpts) + "\n";
 
-        lock (_writeLock)
+        // MCP servers are different processes. Cover rotation and append in
+        // the same critical section, including after a writer crashes.
+        try
         {
+            using var gate = new Mutex(false, @"Local\WinPilot.Audit.v1");
+            try { if (!gate.WaitOne(500)) return; }
+            catch (AbandonedMutexException) { /* This thread now owns it. */ }
             try
             {
                 string? dir = Path.GetDirectoryName(_logPath);
@@ -111,11 +120,9 @@ public sealed class AuditLogger
 
                 File.AppendAllText(_logPath, line, new UTF8Encoding(false));
             }
-            catch
-            {
-                // Audit write failure must never crash input execution
-            }
+            finally { gate.ReleaseMutex(); }
         }
+        catch { /* Storage errors must not cause a replay of the action. */ }
     }
 
     private static string? SanitizeToken(string? input, int maxLen)

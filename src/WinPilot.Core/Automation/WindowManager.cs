@@ -6,6 +6,8 @@ namespace WinPilot.Core.Automation;
 
 public sealed class WindowManager : IWindowBackend
 {
+    public WindowIdentity? ReadIdentity(IntPtr hwnd) => WindowIdentity.Read(hwnd);
+    public IWindowActivity? ObserveWindow(WindowIdentity target) => WindowActivityMonitor.Start(target);
     private static readonly HashSet<string> IgnoredClasses = new(StringComparer.OrdinalIgnoreCase)
     {
         "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
@@ -83,54 +85,36 @@ public sealed class WindowManager : IWindowBackend
 
     public WindowInfoModel? ResolveWindow(string? selector)
     {
+        // A stale numeric HWND is never a title search. Avoid enumerating unrelated
+        // windows when a snapshot or a user already supplied an exact handle.
+        if (!string.IsNullOrWhiteSpace(selector) && TryParseHwnd(selector, out nint hwnd))
+            return hwnd != 0 && Win32.IsWindow(hwnd) ? BuildWindowInfo(hwnd) : null;
         var all = ListWindows(includeMinimized: true);
-        if (all.Count == 0) return null;
+        return string.IsNullOrWhiteSpace(selector) ? all.FirstOrDefault(w => w.IsForeground) ?? all.FirstOrDefault()
+            : SelectUnique(all, selector);
+    }
 
-        if (string.IsNullOrWhiteSpace(selector))
+    public static WindowInfoModel? SelectUnique(IEnumerable<WindowInfoModel> windows, string selector)
+    {
+        if (string.IsNullOrWhiteSpace(selector)) return null;
+        string name = selector.Trim();
+        var all = windows.ToList();
+        if (TryParseHwnd(name, out nint hwnd))
+            return hwnd == 0 ? null : all.FirstOrDefault(w => w.Hwnd == hwnd);
+        if (name.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) return null;
+        string proc = name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name;
+        Func<WindowInfoModel, bool>[] matchers =
+        [
+            w => w.ProcessName.Equals(proc, StringComparison.OrdinalIgnoreCase),
+            w => w.Title.Equals(name, StringComparison.OrdinalIgnoreCase),
+            w => w.Title.Contains(name, StringComparison.OrdinalIgnoreCase),
+            w => w.ProcessName.Contains(proc, StringComparison.OrdinalIgnoreCase)
+        ];
+        foreach (var match in matchers)
         {
-            return all.FirstOrDefault(w => w.IsForeground) ?? all[0];
+            var hits = all.Where(match).Take(2).ToArray();
+            if (hits.Length != 0) return hits.Length == 1 ? hits[0] : null;
         }
-
-        string s = selector.Trim();
-
-        // 1. Exact HWND match (hex or decimal)
-        if (TryParseHwnd(s, out IntPtr parsedHwnd))
-        {
-            var byHwnd = all.FirstOrDefault(w => w.Hwnd == parsedHwnd);
-            if (byHwnd != null) return byHwnd;
-            if (Win32.IsWindow(parsedHwnd))
-            {
-                return BuildWindowInfo(parsedHwnd);
-            }
-        }
-
-        // 2. Exact process name match (prefer foreground, then non-minimized, then dialogs on top)
-        string cleanProc = s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? s[..^4] : s;
-        var procMatches = all.Where(w => w.ProcessName.Equals(cleanProc, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (procMatches.Count > 0)
-        {
-            return procMatches.FirstOrDefault(w => w.IsForeground)
-                ?? procMatches.FirstOrDefault(w => w.IsDialog && !w.IsMinimized)
-                ?? procMatches.FirstOrDefault(w => !w.IsMinimized)
-                ?? procMatches[0];
-        }
-
-        // 3. Exact or substring title match
-        var titleMatches = all.Where(w => w.Title.Contains(s, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (titleMatches.Count > 0)
-        {
-            return titleMatches.FirstOrDefault(w => w.IsForeground)
-                ?? titleMatches.FirstOrDefault(w => !w.IsMinimized)
-                ?? titleMatches[0];
-        }
-
-        // 4. Partial process name match
-        var partialProc = all.Where(w => w.ProcessName.Contains(cleanProc, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (partialProc.Count > 0)
-        {
-            return partialProc.FirstOrDefault(w => !w.IsMinimized) ?? partialProc[0];
-        }
-
         return null;
     }
 

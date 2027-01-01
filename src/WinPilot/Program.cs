@@ -38,7 +38,7 @@ internal static class Program
         string cmd = args[0].ToLowerInvariant();
         var opts = ParseOptions(args.Skip(1).ToArray());
 
-        var session = new PilotSession();
+        using var session = new PilotSession();
         if (opts.TryGetValue("agent-name", out var agentName) && !string.IsNullOrWhiteSpace(agentName))
             session.Hud.AgentName = agentName;
         if (opts.TryGetValue("cursor-theme", out var cursorTheme) && !string.IsNullOrWhiteSpace(cursorTheme))
@@ -55,6 +55,23 @@ internal static class Program
 
         try
         {
+            // Protection is fixed by the launching user, never by MCP arguments.
+            // Do not silently ignore duplicates, misspelled options or "=" syntax.
+            if (cmd == "mcp" && !ValidMcpOptions(args))
+            {
+                Console.Error.WriteLine("Invalid, incomplete or duplicate MCP option. See winpilot --help.");
+                return 2;
+            }
+            if (opts.TryGetValue("background-window", out var backgroundWindow))
+            {
+                string? error = cmd != "mcp" || (opts.ContainsKey("mode") && defaultMode != "background")
+                        ? "invalid_background_options" : session.ProtectForeground(backgroundWindow);
+                if (error != null)
+                {
+                    Console.Error.WriteLine($"Protected background session was not started ({error}).");
+                    return 2;
+                }
+            }
             switch (cmd)
             {
                 case "mcp":
@@ -376,6 +393,22 @@ internal static class Program
         return 0;
     }
 
+    private static bool ValidMcpOptions(string[] args)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < args.Length; i++)
+        {
+            string option = args[i].ToLowerInvariant();
+            if (!seen.Add(option)) return false;
+            if (option == "--no-hud") continue;
+            if (option is not ("--agent-name" or "--cursor-theme" or "--mode" or "--lang" or "--background-window"))
+                return false;
+            if (++i >= args.Length || string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith("--")) return false;
+            if (option == "--mode" && args[i] is not ("background" or "foreground" or "auto")) return false;
+        }
+        return true;
+    }
+
     private static Dictionary<string, string> ParseOptions(string[] args)
     {
         var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -407,6 +440,9 @@ internal static class Program
 
             Usage:
               winpilot mcp [--agent-name Gemini] [--cursor-theme gemini|dragon] [--mode auto|background|foreground] [--lang <tag|auto>] [--no-hud]
+              winpilot mcp --background-window <0xHWND> [--agent-name Gemini] [--cursor-theme gemini|dragon]
+                Protect foreground. Bind one window for this MCP lifetime. Requires a compatible HUD.
+                Use a fresh snapshotId and UIA refId for Edit replace/append and Button invoke.
               winpilot monitors
               winpilot windows [--filter <text>] [--visible-only]
               winpilot snapshot [--window <sel>] [--full-screen] [--ocr auto|always|never]

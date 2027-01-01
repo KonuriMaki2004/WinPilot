@@ -1,4 +1,5 @@
 using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -15,7 +16,7 @@ namespace WinPilot.Mcp;
 /// Zero-dependency JSON-RPC 2.0 MCP stdio server returning native MCP ImageContent + token-lean UTF-8 text.
 /// Never writes logs to stdout; stderr is reserved for diagnostics.
 /// </summary>
-public sealed class McpServer
+public sealed partial class McpServer
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -96,10 +97,10 @@ public sealed class McpServer
         }
     }
 
-    private static JsonNode HandleInitialize(JsonObject? @params)
+    private JsonNode HandleInitialize(JsonObject? @params)
     {
         string clientProtocol = @params?["protocolVersion"]?.GetValue<string>() ?? "2024-11-05";
-        return new JsonObject
+        var result = new JsonObject
         {
             ["protocolVersion"] = clientProtocol,
             ["capabilities"] = new JsonObject
@@ -109,13 +110,19 @@ public sealed class McpServer
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = "winpilot",
-                ["version"] = "0.3.1"
+                ["version"] = typeof(McpServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+                    .InformationalVersion.Split('+')[0] ?? "unknown"
             }
         };
+        if (_session.ProtectedWindow is string hwnd)
+            result["instructions"] = $"Protected background session for {hwnd}. Use winpilot_snapshot, then snapshotId and a UIA refId. " +
+                "Only Edit replace/append and Button invoke are enabled. Never replay an uncertain delivery.";
+        return result;
     }
 
-    private static JsonNode HandleToolsList()
+    private JsonNode HandleToolsList()
     {
+        if (_session.ProtectedWindow != null) return ProtectedTools.DeepClone();
         var tools = new JsonArray
         {
             ToolDef("winpilot_list_windows",
@@ -355,6 +362,11 @@ public sealed class McpServer
     {
         string name = @params?["name"]?.GetValue<string>() ?? string.Empty;
         JsonObject args = @params?["arguments"] as JsonObject ?? new JsonObject();
+        if (_session.ProtectedWindow != null)
+        {
+            if (@params?["arguments"] is not (null or JsonObject)) return ProtectedError();
+            if (ProtectedArgumentError(name, args) is { } error) return ProtectedError(error);
+        }
 
         return name switch
         {
@@ -375,6 +387,12 @@ public sealed class McpServer
 
     private JsonNode CallListWindows(JsonObject args)
     {
+        if (_session.ProtectedWindow != null)
+        {
+            var bound = _session.GetProtectedWindowInfo(out string? error);
+            if (bound == null) return ProtectedError(error ?? "window_identity_changed");
+            return TextResult(JsonSerializer.Serialize(new { windows = new[] { bound } }, JsonOpts));
+        }
         string? filter = Str(args, "filter");
         bool includeMin = Bool(args, "includeMinimized", true);
         var payload = new
@@ -514,6 +532,8 @@ public sealed class McpServer
             result.Success,
             result.CompletedSteps,
             result.TotalSteps,
+            result.MayHaveApplied,
+            result.ForegroundImpact,
             result.ErrorCode,
             result.Message,
             result.Retryable,
@@ -522,11 +542,11 @@ public sealed class McpServer
             result.BoundWindowHwndHex,
             result.LeaseEpoch,
             result.ElapsedMs,
-            steps = result.StepResults.Select(s => new { s.Action, s.Success, s.Delivery, s.ErrorCode, s.SuspectedCause, s.Retryable, s.FocusRestored, s.CursorRestored, s.TargetHwndHex, s.Verification, s.ElapsedMs, s.Message })
+            steps = result.StepResults.Select(s => new { s.Action, s.Success, s.Delivery, s.ErrorCode, s.SuspectedCause, s.Retryable, s.FocusRestored, s.CursorRestored, s.TargetHwndHex, s.Verification, s.ElapsedMs, s.Message, s.ForegroundImpact, s.MayHaveApplied, s.BackgroundEpoch })
         };
         sb.AppendLine(JsonSerializer.Serialize(header, JsonOpts));
 
-        if (result.FinalSnapshot != null)
+        if (result.FinalSnapshot is { Success: true })
         {
             sb.AppendLine(FormatSnapshotTextBlock(result.FinalSnapshot));
         }
@@ -583,6 +603,18 @@ public sealed class McpServer
     private async Task<JsonNode> CallHudAsync(JsonObject args)
     {
         string cmd = (Str(args, "command") ?? "status").ToLowerInvariant();
+        if (_session.ProtectedWindow != null)
+        {
+            if (cmd is not ("status" or "pause" or "stop") || args.Any(arg => arg.Key != "command")) return ProtectedError();
+            var status = cmd == "status" ? _session.Hud.GetGuardStatus() : _session.Hud.Send(new HudCommand { Type = cmd });
+            if (status?.Ok != true) return ProtectedError("hud_unavailable");
+            var self = status.Sessions?.FirstOrDefault(s => s.SessionId == _session.Hud.SessionId);
+            if (self?.ProtectedWindow != _session.ProtectedWindow) return ProtectedError("session_mismatch");
+            return TextResult(JsonSerializer.Serialize(new
+            {
+                protectedWindow = self.ProtectedWindow, self.BackgroundState, self.Paused, status.Stopped, backgroundOnlyLock = true
+            }, JsonOpts));
+        }
         string? agent = Str(args, "agentName");
         if (!string.IsNullOrWhiteSpace(agent)) _session.Hud.AgentName = agent;
 
@@ -750,6 +782,9 @@ public sealed class McpServer
     };
 
     private static JsonNode ErrorResult(string msg) => TextResult(msg, isError: true);
+    private static JsonNode ProtectedError(string errorCode = "protected_background")
+        => ErrorResult(JsonSerializer.Serialize(new { success = false, delivery = "blocked", errorCode, retryable = false,
+            foregroundImpact = "not_attempted", mayHaveApplied = false }, JsonOpts));
 
     private static async Task WriteErrorAsync(StreamWriter writer, JsonNode? id, int code, string message)
     {

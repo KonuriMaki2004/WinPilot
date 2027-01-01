@@ -11,6 +11,8 @@ namespace WinPilot.Core.Automation;
 /// </summary>
 public interface IWindowBackend
 {
+    WindowIdentity? ReadIdentity(IntPtr hwnd) => null;
+    IWindowActivity? ObserveWindow(WindowIdentity target) => null;
     List<WindowInfoModel> ListWindows(bool includeMinimized = true, string? filter = null);
     WindowInfoModel? ResolveWindow(string? selector);
     WindowInfoModel? BuildWindowInfo(IntPtr hWnd);
@@ -28,19 +30,22 @@ public sealed record CaptureRequestOptions(
     string Freshness = "latest",
     long? AfterQpcTicks = null,
     long? AfterFrameSequence = null,
-    int FreshnessTimeoutMs = 350);
+    int FreshnessTimeoutMs = 350,
+    bool WindowOnly = false);
 
 public interface ICaptureBackend
 {
     bool IsWgcSupported { get; }
     CaptureFrame CaptureWindow(IntPtr hWnd, string preferredMethod = "auto", string? processName = null);
     CaptureFrame CaptureWindow(IntPtr hWnd, CaptureRequestOptions options)
-        => CaptureWindow(hWnd, options.PreferredMethod, options.ProcessName);
+        => options.WindowOnly ? throw new InvalidOperationException("Window-only capture unsupported.")
+            : CaptureWindow(hWnd, options.PreferredMethod, options.ProcessName);
     CaptureFrame CaptureMonitor(int? monitorIndex = null);
 }
 
 public interface IUiaBackend
 {
+    bool UsesNativeReferences => false;
     UiaWalkResult InspectWindow(IntPtr hWnd, RectBox captureBoundsScreen, int maxElements = 120, int maxDepth = 24, string? query = null, int timeoutMs = 3500);
 }
 
@@ -91,6 +96,8 @@ public interface IHudBackend
     BrokerResponse? AcquireDesktopLease(IntPtr targetHwnd, int targetPid, string? targetProcess, int ttlMs = BrokerIpcConstants.HardMaxDesktopLeaseMs);
     void ReleaseDesktopLease(string? leaseId);
     BrokerResponse? ExecuteForegroundThroughBroker(BrokerRequest request, int timeoutMs = 10000);
+    BrokerResponse? SendBackground(BrokerRequest request) => null;
+    bool RequiresBackgroundWriter => false;
     bool SupportsBrokerWindowActions => false;
     void NotifyAction(string actionText, string modeLabel, RectBox? monitorBounds = null, double? dpiScale = null);
     void NotifyCursorVisual(string actionText, string modeLabel, int screenX, int screenY, RectBox? highlight = null, RectBox? monitorBounds = null, double? dpiScale = null);

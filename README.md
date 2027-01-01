@@ -42,10 +42,10 @@ Most desktop automation tools on Windows either refuse non-UIA controls, struggl
   - Ships with **20 built-in display languages** (`en`, `zh-Hans`, `zh-Hant`, `ja`, `ko`, `es`, `fr`, `de`, `pt`, `ru`, `it`, `vi`, `th`, `id`, `tr`, `pl`, `nl`, `uk`, `ar` with RTL, `hi`) and **automatically follows Google Antigravity's configured display language** with live config file watching (no restart needed).
   - Surrounds the active monitor with a calm flowing iridescent aura border, target control highlights, and click ripples.
   - Uses Win32 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so **you see every visual cue in real time, while AI screenshots stay 100% pure and unobstructed**.
-- **Dual-Cursor Independent Input Engine**:
-  - Drives a dedicated **Virtual AI Cursor** gliding smoothly to targets, visually decoupled from your physical mouse.
-  - **Tier 1 (Zero Mouse Hijack)**: Uses Windows UI Automation Patterns (`Invoke`, `Toggle`, `Select`, `Expand`, `Value`, `Scroll`) and direct child-`HWND` `PostMessage` routing (`WM_LBUTTONDOWN`, `WM_MOUSEWHEEL`, `WM_CHAR`) without moving your hardware cursor or stealing focus.
-  - **Tier 2 (Atomic Micro-Takeover)**: When Chromium/Electron/Qt/DirectX/custom UI ignores background messages (and `BG Only` lock is off), WinPilot saves your exact physical cursor position, performs a sub-50ms hardware `SendInput` (IME-safe `KEYEVENTF_UNICODE` / clipboard-preserving paste), and restores your cursor immediately.
+- **Background operations and real desktop input**
+  - To keep working in the foreground, bind a separate MCP process to each approved window with `winpilot mcp --background-window 0xHWND`. [Protected sessions](plugin/BACKGROUND.md) only set approved Edit values and invoke approved Buttons. Different applications can write concurrently. The Broker serializes writes to the same application.
+  - Ordinary `background` mode can use broader UIA patterns and direct child-window messages. These avoid moving the system pointer. Applications can still activate themselves.
+  - Ordinary `auto` and `foreground` can use real desktop input with an exclusive lease. If the user intervenes, WinPilot stops and leaves the focus and pointer alone. The virtual cursor is an overlay.
 - **Hybrid Perception (WGC GPU Capture + UIA Denoising + Native Windows OCR + 1:1 Zoom)**:
   - Automatically upgrades blank/DirectX/OpenGL/3D/Unity/occluded `PrintWindow` frames to native **`Windows.Graphics.Capture` (WGC)** with zero yellow capture border on Windows 11.
   - Fast `CacheRequest`-accelerated UIA tree walk (`e1`, `e2`...) with Qt5/Qt6 & Electron denoising + automatic offline `Windows.Media.Ocr` fallback (`o1`, `o2`...).

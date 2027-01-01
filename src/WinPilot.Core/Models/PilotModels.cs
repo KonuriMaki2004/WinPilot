@@ -156,6 +156,9 @@ public sealed class ActionResult
     public string Message { get; set; } = string.Empty;
     public string? ErrorCode { get; set; }
     public string? SuspectedCause { get; set; }
+    public string? ForegroundImpact { get; set; }
+    public bool? MayHaveApplied { get; set; }
+    public long? BackgroundEpoch { get; set; }
     public bool? Retryable { get; set; }
     public bool? FocusRestored { get; set; }
     public bool? CursorRestored { get; set; }
@@ -205,6 +208,8 @@ public sealed class BatchStep
 public sealed class BatchResult
 {
     public bool Success { get; set; }
+    public bool? MayHaveApplied { get; set; }
+    public string? ForegroundImpact { get; set; }
     public int CompletedSteps { get; set; }
     public int TotalSteps { get; set; }
     public string? ErrorCode { get; set; }
@@ -228,6 +233,9 @@ public sealed class AgentSessionSummary
     public bool Paused { get; set; }
     public bool UserPaused { get; set; }
     public bool HoldsLease { get; set; }
+    public string? ProtectedWindow { get; set; }
+    public string? BackgroundState { get; set; }
+    public long BackgroundRevision { get; set; }
     public string ActionText { get; set; } = string.Empty;
     public DateTime LastSeenUtc { get; set; }
 }
@@ -288,5 +296,6 @@ public sealed class HudStatusResponse
     public string Language { get; set; } = "en";
     public string? LanguageSource { get; set; }
     public DesktopLeaseSummary? ActiveLease { get; set; }
+    public bool SupportsBackgroundProtection { get; set; }
     public List<AgentSessionSummary>? Sessions { get; set; }
 }

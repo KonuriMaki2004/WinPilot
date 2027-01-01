@@ -9,11 +9,13 @@ public sealed class UiaWalkResult
     public List<UiElementInfo> Elements { get; } = new();
     public Dictionary<string, AutomationElement> LiveElements { get; } = new(StringComparer.OrdinalIgnoreCase);
     public bool TimedOut { get; set; }
+    public bool ClientUnavailable { get; set; }
     public int ComCalls { get; set; }
 }
 
 public sealed class UiaInspector : IUiaBackend
 {
+    public bool UsesNativeReferences => true;
     // True leaf UIA control types that never host distinct interactive descendants (used in fallback BFS)
     private static readonly HashSet<string> LeafControlTypes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -72,8 +74,10 @@ public sealed class UiaInspector : IUiaBackend
 
         var thread = new Thread(() =>
         {
+            UiaInterop.IElement? nativeRoot = null;
             try
             {
+                nativeRoot = BackgroundUia.OpenRoot(hWnd);
                 bool fastOk = TryFastNativeSubtreeWalk(
                     hWnd, isQtWindow, captureBoundsScreen, maxElements, query, result, cts.Token);
 
@@ -82,6 +86,7 @@ public sealed class UiaInspector : IUiaBackend
                     WalkFallbackBfs(
                         hWnd, isQtWindow, isChromium, captureBoundsScreen, maxElements, maxDepth, query, result, cts.Token);
                 }
+                foreach (var live in result.LiveElements.Values) BackgroundUia.MarkObserved(live, hWnd);
             }
             catch (OperationCanceledException)
             {
@@ -89,21 +94,25 @@ public sealed class UiaInspector : IUiaBackend
             }
             catch
             {
+                result.ClientUnavailable = nativeRoot == null;
                 // Ignore transient COM / ElementNotAvailable errors during live UI mutations
             }
             finally
             {
+                GC.KeepAlive(nativeRoot);
                 done.Set();
             }
         });
-        thread.SetApartmentState(ApartmentState.STA);
+        thread.SetApartmentState(ApartmentState.MTA);
         thread.IsBackground = true;
         thread.Start();
 
         if (!done.Wait(timeoutMs + 250))
         {
             cts.Cancel();
-            result.TimedOut = true;
+            // The provider may still return on its own thread. Do not publish
+            // a result whose collections that thread can continue to mutate.
+            return new UiaWalkResult { TimedOut = true };
         }
 
         return result;

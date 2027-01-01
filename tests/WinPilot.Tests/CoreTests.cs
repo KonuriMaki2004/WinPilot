@@ -15,9 +15,16 @@ internal static class Program
     private static int _failed;
 
     [STAThread]
-    private static async Task<int> Main()
+    private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
+        if (args is ["--background"])
+        {
+            BackgroundPolicyTests.RunAll(Run, Assert);
+            await OfflineRoutingTests.RunAllAsync(Run, RunAsync, Assert);
+            Console.WriteLine($"WinPilot background tests: {_passed} passed, {_failed} failed.");
+            return _failed == 0 ? 0 : 1;
+        }
         DpiHelper.EnsurePerMonitorDpiAwareness();
 
         Run("Monitor enumeration returns at least one monitor", () =>
@@ -342,6 +349,7 @@ internal static class Program
 
         await OfflineRoutingTests.RunAllAsync(Run, RunAsync, Assert);
         await V03AcceptanceTests.RunAllAsync(Run, RunAsync, Assert);
+        BackgroundPolicyTests.RunAll(Run, Assert);
 
         Console.WriteLine($"\nWinPilot.Tests Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;

@@ -73,6 +73,32 @@ public sealed class HudClient : IHudBackend, IDisposable
     // if a Broker pipe disconnects after AcquireDesktopLease, window actions MUST fail closed via Broker
     // rather than silently falling back to uncoordinated local Win32 calls (P0-B: Y06/Y07/Y08).
     public bool SupportsBrokerWindowActions => Enabled;
+    public bool RequiresBackgroundWriter { get; private set; }
+
+    public BrokerResponse? SendBackground(BrokerRequest request)
+    {
+        // A protected grant is tied to this connection. A reconnect cannot
+        // supply authority for a previously observed window or lease.
+        if ((!Enabled && request.ModeLabel != "ordinary") || !_broker.IsConnected || request.SessionId != SessionId ||
+            request.BrokerInstanceId != BrokerInstanceId) return null;
+        var reply = _broker.Send(request, 550);
+        if (request.Type != "bind_background" || reply?.Ok != true) return reply;
+        // The WPF pill is created lazily on a cold start. Never expose a
+        // protected MCP until its actual pause controls are visible.
+        var start = Stopwatch.StartNew();
+        do
+        {
+            var guard = TrySend(new HudCommand { Type = "get_status" }, 1200);
+            if (guard == null || guard.InstanceId != request.BrokerInstanceId ||
+                guard.Stopped || guard.UserStopped || guard.Paused || guard.UserPaused) return null;
+            var session = guard.Sessions?.FirstOrDefault(s => s.SessionId == request.SessionId);
+            if (session == null || session.Paused || session.UserPaused ||
+                session.ProtectedWindow != request.BackgroundTarget?.HwndHex) return null;
+            if (guard.Visible) return reply;
+            Thread.Sleep(20);
+        } while (start.ElapsedMilliseconds < 1800);
+        return null;
+    }
 
     public bool EnsureHudRunning()
     {
@@ -201,10 +227,21 @@ public sealed class HudClient : IHudBackend, IDisposable
     /// </summary>
     public HudStatusResponse? GetGuardStatus()
     {
+        HudStatusResponse? ObserveCapabilities(HudStatusResponse status)
+        {
+            if (status.SupportsBackgroundProtection) RequiresBackgroundWriter = true;
+            if (!RequiresBackgroundWriter) return status;
+            // Once an authoritative gate was seen, a reconnect or incompatible
+            // HUD cannot downgrade this process to uncoordinated local writes.
+            if (!status.SupportsBackgroundProtection || !_broker.TryEnsureConnected(500) ||
+                _broker.BrokerInstanceId != status.InstanceId) return null;
+            return status;
+        }
         if (!Enabled)
         {
-            var live = TrySend(new HudCommand { Type = "get_status" }, 40);
-            if (live != null) return live;
+            var live = TrySend(new HudCommand { Type = "get_status" }, 150);
+            if (live != null) return ObserveCapabilities(live);
+            if (RequiresBackgroundWriter) return null;
 
             var loc = AppLocaleResolver.Resolve();
             return new HudStatusResponse
@@ -218,12 +255,14 @@ public sealed class HudClient : IHudBackend, IDisposable
             };
         }
 
-        var resp = TrySend(new HudCommand { Type = "get_status" }, _hudKnownAlive ? 150 : 90);
+        // A second client can arrive while the first one is creating the
+        // non-activating WPF pill. Allow cold initialization, never skip it.
+        var resp = TrySend(new HudCommand { Type = "get_status" }, _hudKnownAlive ? 200 : 1200);
         if (resp != null)
         {
             _hudKnownAlive = true;
-            if (!_broker.IsConnected) _broker.TryEnsureConnected(80);
-            return resp;
+            if (!_broker.IsConnected) _broker.TryEnsureConnected(500);
+            return ObserveCapabilities(resp);
         }
 
         if (!_hudKnownAlive && EnsureHudRunning())
@@ -232,7 +271,7 @@ public sealed class HudClient : IHudBackend, IDisposable
             if (resp != null)
             {
                 _hudKnownAlive = true;
-                return resp;
+                return ObserveCapabilities(resp);
             }
         }
 
