@@ -182,11 +182,15 @@ public sealed class BatchStep
 {
     public string Action { get; set; } = string.Empty; // click, type, hotkey, scroll, drag, wait, focus
     public string? RefId { get; set; }
+    public string? FromRefId { get; set; }
+    public int? FromX { get; set; }
+    public int? FromY { get; set; }
     public int? X { get; set; }
     public int? Y { get; set; }
     public int? ToX { get; set; }
     public int? ToY { get; set; }
     public string? ToRefId { get; set; }
+    public string? CoordSpace { get; set; } // null (default) | "snapshot" | "window" | "screen"
     public string? Button { get; set; } // left, right, middle, double
     public string? Text { get; set; }
     public bool ClearFirst { get; set; }

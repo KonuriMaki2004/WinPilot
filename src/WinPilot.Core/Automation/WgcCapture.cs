@@ -148,6 +148,7 @@ public sealed class CaptureSessionPool : IDisposable
     private long _freshWaits;
     private long _resizesHandled;
     private long _idleEvictions;
+    private long _nextFrameSequence;
     private double _lastCaptureMs;
     private double _lastGpuCopyMs;
     private volatile bool _disposed;
@@ -494,7 +495,10 @@ public sealed class CaptureSessionPool : IDisposable
                 return;
             }
 
-            long seq = ++entry.FrameSequence;
+            // Pool-lifetime monotonic frame sequence: strictly increasing within a generation
+            // and comparable across idle eviction + producer recreation (W01) while preserving QPC floor checks.
+            long seq = Interlocked.Increment(ref _nextFrameSequence);
+            entry.FrameSequence = seq;
             var snap = new PooledFrameSnapshot
             {
                 Key = entry.Key,

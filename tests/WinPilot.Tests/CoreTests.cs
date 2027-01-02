@@ -350,6 +350,8 @@ internal static class Program
         await OfflineRoutingTests.RunAllAsync(Run, RunAsync, Assert);
         await V03AcceptanceTests.RunAllAsync(Run, RunAsync, Assert);
         BackgroundPolicyTests.RunAll(Run, Assert);
+        await GroupBRegressionTests.RunAllAsync(Run, RunAsync, Assert);
+        await GroupCRegressionTests.RunAllAsync(Run, RunAsync, Assert);
 
         Console.WriteLine($"\nWinPilot.Tests Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;

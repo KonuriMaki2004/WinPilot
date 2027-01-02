@@ -27,6 +27,13 @@ public sealed partial class PilotSession
         public Dictionary<string, int[]>? CachedRuntimeIds { get; init; }
         public long CapturedAtMs { get; init; } = Environment.TickCount64;
         public Observation? ProtectedObservation { get; init; }
+        public RectBox SourceBaseBoundsAtCapture { get; init; }
+        public int CropOffsetFromBaseX { get; init; }
+        public int CropOffsetFromBaseY { get; init; }
+        public int? SourceMonitorIndex { get; init; }
+        public bool DesktopSourceMetadataMissing { get; init; }
+        public double ExactScaleToScreenX { get; init; } = 1.0;
+        public double ExactScaleToScreenY { get; init; } = 1.0;
     }
 
     private static readonly JsonSerializerOptions CacheJsonOpts = new()
@@ -100,9 +107,13 @@ public sealed partial class PilotSession
     public Task<SnapshotResult> SnapshotAsync(SnapshotOptions options)
         => SnapshotInternalAsync(options, activeBatchToken: null);
 
-    private async Task<SnapshotResult> SnapshotInternalAsync(SnapshotOptions options, ExecutionAuthorityToken? activeBatchToken)
+    private async Task<SnapshotResult> SnapshotInternalAsync(
+        SnapshotOptions options,
+        ExecutionAuthorityToken? activeBatchToken,
+        TargetBinding? pinnedBinding = null,
+        WindowIdentity? pinnedIdentity = null)
     {
-        if (_protection == null) return await CaptureSnapshotAsync(options, activeBatchToken, null);
+        if (_protection == null) return await CaptureSnapshotAsync(options, activeBatchToken, null, pinnedBinding, pinnedIdentity);
         if (options.FullScreen || options.MonitorIndex.HasValue ||
             options.CaptureMethod?.ToLowerInvariant() is not ("auto" or "wgc" or "printwindow") ||
             !string.IsNullOrEmpty(options.SaveToPath))
@@ -119,38 +130,217 @@ public sealed partial class PilotSession
         }
     }
 
-    private async Task<SnapshotResult> CaptureSnapshotAsync(SnapshotOptions options,
-        ExecutionAuthorityToken? activeBatchToken, Observation? observation)
+    private async Task<SnapshotResult> CaptureSnapshotAsync(
+        SnapshotOptions options,
+        ExecutionAuthorityToken? activeBatchToken,
+        Observation? observation,
+        TargetBinding? pinnedBinding = null,
+        WindowIdentity? pinnedIdentity = null)
     {
         var sw = Stopwatch.StartNew();
         WindowInfoModel? targetWin = null;
-        bool wantCrop = options.CropWidth.HasValue && options.CropHeight.HasValue &&
-                        options.CropWidth.Value > 0 && options.CropHeight.Value > 0;
 
-        // Validate explicit SourceSnapshotId up front
-        if (!string.IsNullOrWhiteSpace(options.SourceSnapshotId) &&
-            !_snapshotRing.ContainsKey(options.SourceSnapshotId.Trim()))
+        bool hasCropX = options.CropX.HasValue;
+        bool hasCropY = options.CropY.HasValue;
+        bool hasCropW = options.CropWidth.HasValue;
+        bool hasCropH = options.CropHeight.HasValue;
+        bool hasAnyCrop = hasCropX || hasCropY || hasCropW || hasCropH;
+        if ((options.CropWidth is int cropWCheck && cropWCheck <= 0) || (options.CropHeight is int cropHCheck && cropHCheck <= 0))
+            return SnapshotError("invalid_argument", "cropWidth and cropHeight must be positive integers.", sw.ElapsedMilliseconds);
+        if ((options.CropX is int cropXCheck && cropXCheck < 0) || (options.CropY is int cropYCheck && cropYCheck < 0))
+            return SnapshotError("invalid_argument", "cropX and cropY must be non-negative integers.", sw.ElapsedMilliseconds);
+        if (hasAnyCrop && (!hasCropW || !hasCropH))
+            return SnapshotError("invalid_argument", "Both cropWidth and cropHeight are required whenever any crop parameter is specified.", sw.ElapsedMilliseconds);
+        bool wantCrop = false;
+        int cropWidth = 0;
+        int cropHeight = 0;
+        if (options.CropWidth is int validatedCropW && options.CropHeight is int validatedCropH)
         {
-            return SnapshotError("snapshot_expired",
-                $"Source snapshot '{options.SourceSnapshotId}' is no longer in cache (last {MaxCachedSnapshots} kept).",
-                sw.ElapsedMilliseconds);
+            wantCrop = true;
+            cropWidth = validatedCropW;
+            cropHeight = validatedCropH;
         }
 
-        if (!options.FullScreen && !options.MonitorIndex.HasValue)
-        {
-            bool hasExplicitWindow = !string.IsNullOrWhiteSpace(options.Window);
-            targetWin = _protection != null ? Windows.BuildWindowInfo(_protection.Target.Hwnd) : hasExplicitWindow
-                ? Windows.ResolveWindow(options.Window)
-                : Windows.GetForegroundWindowInfo() ?? Windows.ResolveWindow(null);
+        // P04 / P05: Resolve and bind sourceSnapshotId BEFORE any window fallback, minimized restore, capture, UIA, or OCR!
+        bool hasSourceSnapshot = !string.IsNullOrWhiteSpace(options.SourceSnapshotId);
+        SnapshotCacheEntry? sourceEntry = null;
+        bool forceDesktopCapture = false;
+        int? effectiveMonitorIndex = options.MonitorIndex;
 
-            // CRITICAL: NEVER silently fall back to full desktop monitor when an explicit window was requested!
-            if (hasExplicitWindow && targetWin == null)
+        if (hasSourceSnapshot)
+        {
+            if (!_snapshotRing.TryGetValue(options.SourceSnapshotId!.Trim(), out sourceEntry))
             {
-                if (_protection != null) return SnapshotError("window_identity_changed",
-                    "The protected window is no longer available.", sw.ElapsedMilliseconds);
-                return SnapshotError("window_not_found",
-                    $"Target window '{options.Window}' was not found. Refusing to fall back to full screen; pass fullScreen=true explicitly to capture a monitor.",
+                return SnapshotError("snapshot_expired",
+                    $"Source snapshot '{options.SourceSnapshotId}' is no longer in cache (last {MaxCachedSnapshots} kept).",
                     sw.ElapsedMilliseconds);
+            }
+
+            if (sourceEntry.Binding != null && sourceEntry.Binding.Hwnd != IntPtr.Zero)
+            {
+                if (options.FullScreen || options.MonitorIndex.HasValue)
+                {
+                    return SnapshotError("target_conflict",
+                        $"Source snapshot '{options.SourceSnapshotId}' belongs to window {sourceEntry.Binding.HwndHex} ({sourceEntry.Binding.Title}) and conflicts with fullScreen/monitorIndex.",
+                        sw.ElapsedMilliseconds);
+                }
+
+                if (!string.IsNullOrWhiteSpace(options.Window))
+                {
+                    var explicitWin = Windows.ResolveWindow(options.Window);
+                    if (explicitWin == null)
+                    {
+                        return SnapshotError(_protection != null ? "window_identity_changed" : "window_not_found",
+                            $"Target window '{options.Window}' was not found.",
+                            sw.ElapsedMilliseconds);
+                    }
+
+                    if (explicitWin.Hwnd != sourceEntry.Binding.Hwnd)
+                    {
+                        return SnapshotError("target_conflict",
+                            $"Source snapshot '{options.SourceSnapshotId}' belongs to window {sourceEntry.Binding.HwndHex} ({sourceEntry.Binding.Title}), which conflicts with explicit window '{options.Window}' ({explicitWin.HwndHex}).",
+                            sw.ElapsedMilliseconds);
+                    }
+
+                    if (explicitWin.ProcessId != sourceEntry.Binding.ProcessId ||
+                        (sourceEntry.Identity != null && Windows.ReadIdentity(explicitWin.Hwnd) != sourceEntry.Identity))
+                    {
+                        return SnapshotError(_protection != null ? "window_identity_changed" : "window_closed",
+                            $"Source snapshot window {sourceEntry.Binding.HwndHex} ({sourceEntry.Binding.Title}) closed or its identity changed. Take a fresh snapshot.",
+                            sw.ElapsedMilliseconds);
+                    }
+                }
+
+                if (!Windows.IsWindowAlive(sourceEntry.Binding.Hwnd, sourceEntry.Binding.ProcessId) ||
+                    (sourceEntry.Identity != null && Windows.ReadIdentity(sourceEntry.Binding.Hwnd) != sourceEntry.Identity))
+                {
+                    return SnapshotError(_protection != null ? "window_identity_changed" : "window_closed",
+                        $"Source snapshot window {sourceEntry.Binding.HwndHex} ({sourceEntry.Binding.Title}) closed or its identity changed. Take a fresh snapshot.",
+                        sw.ElapsedMilliseconds);
+                }
+
+                targetWin = Windows.BuildWindowInfo(sourceEntry.Binding.Hwnd);
+                if (targetWin == null || targetWin.ProcessId != sourceEntry.Binding.ProcessId)
+                {
+                    return SnapshotError(_protection != null ? "window_identity_changed" : "window_closed",
+                        $"Source snapshot window {sourceEntry.Binding.HwndHex} ({sourceEntry.Binding.Title}) is no longer available.",
+                        sw.ElapsedMilliseconds);
+                }
+
+                if (!targetWin.IsMinimized &&
+                    sourceEntry.Snapshot.TargetWindowBoundsAtCapture is RectBox srcWinBounds &&
+                    (targetWin.Bounds.Width != srcWinBounds.Width || targetWin.Bounds.Height != srcWinBounds.Height))
+                {
+                    return SnapshotError("window_resized",
+                        $"Target window resized from {srcWinBounds.Width}x{srcWinBounds.Height} to {targetWin.Bounds.Width}x{targetWin.Bounds.Height} since source snapshot '{sourceEntry.Snapshot.SnapshotId}'. Take a fresh snapshot.",
+                        sw.ElapsedMilliseconds);
+                }
+            }
+            else
+            {
+                if (_protection != null)
+                {
+                    return SnapshotError("protected_background",
+                        "Desktop-scoped source snapshot cannot be used in protected window mode.",
+                        sw.ElapsedMilliseconds);
+                }
+                if (pinnedBinding != null && pinnedBinding.Hwnd != IntPtr.Zero)
+                {
+                    return SnapshotError("target_conflict",
+                        $"Source snapshot '{options.SourceSnapshotId}' is desktop-scoped and conflicts with pinned window {pinnedBinding.HwndHex} ({pinnedBinding.Title}).",
+                        sw.ElapsedMilliseconds);
+                }
+                if (sourceEntry.DesktopSourceMetadataMissing)
+                {
+                    return SnapshotError("snapshot_expired",
+                        $"Desktop source snapshot '{options.SourceSnapshotId}' is missing required monitor/crop metadata. Take a fresh snapshot.",
+                        sw.ElapsedMilliseconds);
+                }
+                if (!string.IsNullOrWhiteSpace(options.Window))
+                {
+                    return SnapshotError("target_conflict",
+                        $"Source snapshot '{options.SourceSnapshotId}' is desktop-scoped and conflicts with explicit window '{options.Window}'.",
+                        sw.ElapsedMilliseconds);
+                }
+                if (options.MonitorIndex is int requestedMonitor)
+                {
+                    if (sourceEntry.SourceMonitorIndex is not int sourceMonitor)
+                    {
+                        return SnapshotError("target_conflict",
+                            $"Source snapshot '{options.SourceSnapshotId}' used the default monitor and cannot be redirected to explicit monitorIndex {requestedMonitor}. Omit monitorIndex or take a fresh snapshot.",
+                            sw.ElapsedMilliseconds);
+                    }
+                    if (requestedMonitor != sourceMonitor)
+                    {
+                        return SnapshotError("target_conflict",
+                            $"Source snapshot '{options.SourceSnapshotId}' belongs to monitor {sourceMonitor}, which conflicts with monitorIndex {requestedMonitor}.",
+                            sw.ElapsedMilliseconds);
+                    }
+                }
+                forceDesktopCapture = true;
+                effectiveMonitorIndex = options.MonitorIndex ?? sourceEntry.SourceMonitorIndex;
+            }
+
+            if (wantCrop && sourceEntry != null)
+            {
+                int srcImgW = sourceEntry.Snapshot.ImageWidth > 0 ? sourceEntry.Snapshot.ImageWidth : sourceEntry.Snapshot.CaptureBoundsScreen.Width;
+                int srcImgH = sourceEntry.Snapshot.ImageHeight > 0 ? sourceEntry.Snapshot.ImageHeight : sourceEntry.Snapshot.CaptureBoundsScreen.Height;
+                int preInX = options.CropX ?? 0;
+                int preInY = options.CropY ?? 0;
+                if ((long)preInX + cropWidth > srcImgW || (long)preInY + cropHeight > srcImgH)
+                {
+                    return SnapshotError("invalid_argument",
+                        $"Crop region ({preInX},{preInY},{cropWidth}x{cropHeight}) exceeds source snapshot image bounds ({srcImgW}x{srcImgH}).",
+                        sw.ElapsedMilliseconds);
+                }
+            }
+        }
+
+        if (pinnedBinding != null && pinnedBinding.Hwnd != IntPtr.Zero)
+        {
+            if (forceDesktopCapture || options.FullScreen || options.MonitorIndex.HasValue)
+            {
+                return SnapshotError("target_conflict",
+                    $"Snapshot options conflict with pinned window {pinnedBinding.HwndHex} ({pinnedBinding.Title}).",
+                    sw.ElapsedMilliseconds);
+            }
+            if (CheckPinnedWindowStatus(pinnedBinding, pinnedIdentity, closedAsNotFound: true) is { } prePinDrift)
+            {
+                return SnapshotError(prePinDrift.code, prePinDrift.message, sw.ElapsedMilliseconds);
+            }
+            if (targetWin != null && (targetWin.Hwnd != pinnedBinding.Hwnd || targetWin.ProcessId != pinnedBinding.ProcessId))
+            {
+                return SnapshotError("target_conflict",
+                    $"Source target {targetWin.HwndHex} conflicts with pinned window {pinnedBinding.HwndHex} ({pinnedBinding.Title}).",
+                    sw.ElapsedMilliseconds);
+            }
+            targetWin = Windows.BuildWindowInfo(pinnedBinding.Hwnd);
+            if (targetWin == null)
+            {
+                return SnapshotError("window_not_found",
+                    $"Bound window {pinnedBinding.HwndHex} ({pinnedBinding.Title}) is no longer present.",
+                    sw.ElapsedMilliseconds);
+            }
+        }
+
+        if (!forceDesktopCapture && !options.FullScreen && !options.MonitorIndex.HasValue)
+        {
+            if (!hasSourceSnapshot && pinnedBinding == null)
+            {
+                bool hasExplicitWindow = !string.IsNullOrWhiteSpace(options.Window);
+                targetWin = _protection != null ? Windows.BuildWindowInfo(_protection.Target.Hwnd) : hasExplicitWindow
+                    ? Windows.ResolveWindow(options.Window)
+                    : Windows.GetForegroundWindowInfo() ?? Windows.ResolveWindow(null);
+
+                // CRITICAL: NEVER silently fall back to full desktop monitor when an explicit window was requested!
+                if (hasExplicitWindow && targetWin == null)
+                {
+                    if (_protection != null) return SnapshotError("window_identity_changed",
+                        "The protected window is no longer available.", sw.ElapsedMilliseconds);
+                    return SnapshotError("window_not_found",
+                        $"Target window '{options.Window}' was not found. Refusing to fall back to full screen; pass fullScreen=true explicitly to capture a monitor.",
+                        sw.ElapsedMilliseconds);
+                }
             }
 
             if (targetWin != null)
@@ -262,6 +452,29 @@ public sealed partial class PilotSession
                     {
                         if (restoreLeaseId != null) Hud.ReleaseDesktopLease(restoreLeaseId);
                     }
+
+                    if (pinnedBinding != null &&
+                        CheckPinnedWindowStatus(pinnedBinding, pinnedIdentity, closedAsNotFound: true) is { } restoredPinDrift)
+                    {
+                        return SnapshotError(restoredPinDrift.code, restoredPinDrift.message, sw.ElapsedMilliseconds);
+                    }
+                    if (sourceEntry != null && sourceEntry.Binding != null)
+                    {
+                        if (!Windows.IsWindowAlive(sourceEntry.Binding.Hwnd, sourceEntry.Binding.ProcessId) ||
+                            (sourceEntry.Identity != null && Windows.ReadIdentity(sourceEntry.Binding.Hwnd) != sourceEntry.Identity))
+                        {
+                            return SnapshotError("window_closed",
+                                $"Source snapshot window {sourceEntry.Binding.HwndHex} ({sourceEntry.Binding.Title}) changed during restore.",
+                                sw.ElapsedMilliseconds);
+                        }
+                        if (sourceEntry.Snapshot.TargetWindowBoundsAtCapture is RectBox restoredSrcBounds &&
+                            (targetWin.Bounds.Width != restoredSrcBounds.Width || targetWin.Bounds.Height != restoredSrcBounds.Height))
+                        {
+                            return SnapshotError("window_resized",
+                                $"Target window resized from {restoredSrcBounds.Width}x{restoredSrcBounds.Height} to {targetWin.Bounds.Width}x{targetWin.Bounds.Height} since source snapshot '{sourceEntry.Snapshot.SnapshotId}'.",
+                                sw.ElapsedMilliseconds);
+                        }
+                    }
                 }
                 _activeTargetBinding = targetWin.ToBinding();
             }
@@ -272,10 +485,21 @@ public sealed partial class PilotSession
         }
         else
         {
+            targetWin = null;
             _activeTargetBinding = null;
         }
 
         var identity = targetWin == null ? null : Windows.ReadIdentity(targetWin.Hwnd);
+        if (pinnedBinding != null && CheckPinnedWindowStatus(pinnedBinding, pinnedIdentity, closedAsNotFound: true) is { } capPinDrift)
+        {
+            return SnapshotError(capPinDrift.code, capPinDrift.message, sw.ElapsedMilliseconds);
+        }
+        if (sourceEntry?.Identity != null && identity != sourceEntry.Identity)
+        {
+            return SnapshotError(_protection != null ? "window_identity_changed" : "window_closed",
+                "Source snapshot target window identity changed before capture.",
+                sw.ElapsedMilliseconds);
+        }
         RectBox? fullWindowBoundsAtCapture = targetWin?.Bounds;
         bool ocrAlways = string.Equals(options.IncludeOcr, "always", StringComparison.OrdinalIgnoreCase);
         bool ocrAuto = string.Equals(options.IncludeOcr, "auto", StringComparison.OrdinalIgnoreCase);
@@ -318,7 +542,7 @@ public sealed partial class PilotSession
             {
                 frame = targetWin != null
                     ? CaptureBound(targetWin.Hwnd, capReqOpts)
-                    : Capture.CaptureMonitor(options.MonitorIndex);
+                    : Capture.CaptureMonitor(effectiveMonitorIndex);
             }
             if (options.IncludeUia && targetWin != null)
             {
@@ -327,10 +551,23 @@ public sealed partial class PilotSession
             }
         }
 
+        if (sourceEntry != null && sourceEntry.Binding == null && frame != null &&
+            sourceEntry.SourceBaseBoundsAtCapture is { Width: > 0, Height: > 0 } expectedDeskBounds &&
+            frame.BoundsScreen != expectedDeskBounds)
+        {
+            return SnapshotError("target_conflict",
+                $"Captured monitor bounds ({frame.BoundsScreen.X},{frame.BoundsScreen.Y},{frame.BoundsScreen.Width}x{frame.BoundsScreen.Height}) do not match source desktop snapshot monitor ({expectedDeskBounds.X},{expectedDeskBounds.Y},{expectedDeskBounds.Width}x{expectedDeskBounds.Height}).",
+                sw.ElapsedMilliseconds);
+        }
+
+        RectBox baseFrameBounds = frame?.BoundsScreen ?? targetWin?.Bounds ?? DpiHelper.GetVirtualScreenBounds();
         bool isCropped = false;
         if (wantCrop && frame != null)
         {
-            var localCrop = ResolveCropRect(options, frame);
+            if (!TryResolveCropRect(options, sourceEntry, targetWin, identity, frame, out var localCrop, out string? cropErrCode, out string? cropErrMsg))
+            {
+                return SnapshotError(cropErrCode!, cropErrMsg!, sw.ElapsedMilliseconds);
+            }
             frame = ScreenCapture.CropFrame(frame, localCrop);
             isCropped = true;
         }
@@ -377,7 +614,7 @@ public sealed partial class PilotSession
         {
             frame ??= targetWin != null
                 ? CaptureBound(targetWin.Hwnd, capReqOpts)
-                : Capture.CaptureMonitor(options.MonitorIndex);
+                : Capture.CaptureMonitor(effectiveMonitorIndex);
 
             var (ocrElements, note) = await Ocr.RecognizeAsync(frame, combinedElements, 60, options.Query);
             combinedElements.AddRange(ocrElements);
@@ -409,15 +646,37 @@ public sealed partial class PilotSession
             imgH = rendered.Height;
             scaleX = rendered.ScaleToScreenX;
             scaleY = rendered.ScaleToScreenY;
+        }
 
-            if (!string.IsNullOrWhiteSpace(options.SaveToPath))
+        if (pinnedBinding != null && CheckPinnedWindowStatus(pinnedBinding, pinnedIdentity, closedAsNotFound: true) is { } postPinDrift)
+            return SnapshotError(postPinDrift.code, postPinDrift.message, sw.ElapsedMilliseconds);
+        if (identity != null && (identity.ProcessId != targetWin!.ProcessId || Windows.ReadIdentity(targetWin.Hwnd) != identity))
+            return SnapshotError("window_closed", "Target changed during capture. Select it again.", sw.ElapsedMilliseconds);
+
+        if (observation.HasValue)
+        {
+            var error = Observe(options.Window, out var after);
+            if (error != null || observation != after || identity != _protection?.Target)
+                return SnapshotError(error ?? "needs_observation", "Target changed during capture.", sw.ElapsedMilliseconds);
+        }
+
+        if (imageBytes != null && !string.IsNullOrWhiteSpace(options.SaveToPath))
+        {
+            string fullPath = Path.GetFullPath(options.SaveToPath);
+            string? dir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tempPath = fullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
             {
-                string fullPath = Path.GetFullPath(options.SaveToPath);
-                string? dir = Path.GetDirectoryName(fullPath);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                await File.WriteAllBytesAsync(fullPath, imageBytes);
-                savedPath = fullPath;
+                await File.WriteAllBytesAsync(tempPath, imageBytes);
+                File.Move(tempPath, fullPath, overwrite: true);
             }
+            catch
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                throw;
+            }
+            savedPath = fullPath;
         }
 
         var result = new SnapshotResult
@@ -445,16 +704,8 @@ public sealed partial class PilotSession
             FrameCapturedQpcTicks = frame?.CapturedQpcTicks ?? 0,
             ElapsedMs = sw.ElapsedMilliseconds
         };
-
-        if (identity != null && (identity.ProcessId != targetWin!.ProcessId || Windows.ReadIdentity(targetWin.Hwnd) != identity))
-            return SnapshotError("window_closed", "Target changed during capture. Select it again.", sw.ElapsedMilliseconds);
-
-        if (observation.HasValue)
-        {
-            var error = Observe(options.Window, out var after);
-            if (error != null || observation != after || identity != _protection?.Target)
-                return SnapshotError(error ?? "needs_observation", "Target changed during capture.", sw.ElapsedMilliseconds);
-        }
+        int cropOffsetX = isCropped ? effectiveBounds.X - baseFrameBounds.X : 0;
+        int cropOffsetY = isCropped ? effectiveBounds.Y - baseFrameBounds.Y : 0;
         var entry = new SnapshotCacheEntry
         {
             Snapshot = result,
@@ -462,7 +713,13 @@ public sealed partial class PilotSession
             ProtectedObservation = observation,
             ElementsByRef = combinedElements.ToDictionary(e => e.RefId, StringComparer.OrdinalIgnoreCase),
             LiveUiaByRef = liveUia,
-            Binding = targetWin?.ToBinding()
+            Binding = targetWin?.ToBinding(),
+            SourceBaseBoundsAtCapture = baseFrameBounds,
+            CropOffsetFromBaseX = cropOffsetX,
+            CropOffsetFromBaseY = cropOffsetY,
+            SourceMonitorIndex = targetWin == null ? effectiveMonitorIndex : null,
+            ExactScaleToScreenX = scaleX,
+            ExactScaleToScreenY = scaleY
         };
         CacheSnapshot(entry);
 
@@ -713,7 +970,7 @@ public sealed partial class PilotSession
         string? refId = null,
         int? x = null,
         int? y = null,
-        string coordSpace = "snapshot",
+        string? coordSpace = null,
         string button = "left",
         string? window = null,
         string? mode = null,
@@ -726,7 +983,7 @@ public sealed partial class PilotSession
         string? refId,
         int? x,
         int? y,
-        string coordSpace,
+        string? coordSpace,
         string button,
         string? window,
         string? mode,
@@ -740,6 +997,13 @@ public sealed partial class PilotSession
         if (_protection != null)
             return ProtectedWrite(new BatchStep { Action = "click", RefId = refId, Button = button, X = x, Y = y,
                 Verify = verify, Expect = expect }, window, mode, snapshotId);
+        if (!TryValidateExpect(expect, out var expectErr))
+            return Fail("click", "invalid_argument", expectErr!);
+        if (!TryValidateCoordSpace(coordSpace, out var normalizedCoordSpace, out var csErr))
+            return Fail("click", "invalid_argument", csErr!);
+        if (string.IsNullOrWhiteSpace(refId) && (!x.HasValue || !y.HasValue))
+            return Fail("click", "invalid_argument", "Specify either refId (e.g. 'e3' or 'o2') or (x, y) coordinates.");
+
         if (TryGetGuardFailure("click", out var blocked, out bool bgLock, out _, expectedHudInstance))
         {
             RecordActionAudit(blocked, pinnedBinding);
@@ -747,7 +1011,7 @@ public sealed partial class PilotSession
         }
 
         bool requiresSnapshot = !string.IsNullOrWhiteSpace(refId) ||
-            (x.HasValue && y.HasValue && !string.Equals(coordSpace, "screen", StringComparison.OrdinalIgnoreCase));
+            (x.HasValue && y.HasValue && normalizedCoordSpace is not ("screen" or "window"));
         if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err, requiresSnapshot))
             return Fail("click", err!.Value.code, err.Value.message);
 
@@ -771,13 +1035,10 @@ public sealed partial class PilotSession
             if (!TryResolveLiveUia(ctx, info, out uiaEl))
                 return Fail("click", "stale_element", "Cannot verify control identity in the bound window. Take a new snapshot.");
         }
-        else if (x.HasValue && y.HasValue)
-        {
-            (screenX, screenY) = MapToScreen(x.Value, y.Value, coordSpace, ctx, deltaX, deltaY);
-        }
         else
         {
-            return Fail("click", "invalid_argument", "Specify either refId (e.g. 'e3' or 'o2') or (x, y) coordinates.");
+            if (!TryMapToScreen(x!.Value, y!.Value, normalizedCoordSpace, binding, ctx, deltaX, deltaY, out screenX, out screenY, out var mapCode, out var mapMsg))
+                return Fail("click", mapCode!, mapMsg!);
         }
 
         var beforeState = CapturePreActionUiaState(uiaEl, verify, expect);
@@ -794,7 +1055,7 @@ public sealed partial class PilotSession
         string? refId = null,
         int? x = null,
         int? y = null,
-        string coordSpace = "snapshot",
+        string? coordSpace = null,
         bool clearFirst = false,
         bool pressEnter = false,
         string? window = null,
@@ -812,7 +1073,7 @@ public sealed partial class PilotSession
         string? refId,
         int? x,
         int? y,
-        string coordSpace,
+        string? coordSpace,
         bool clearFirst,
         bool pressEnter,
         string? window,
@@ -831,6 +1092,13 @@ public sealed partial class PilotSession
             return ProtectedWrite(new BatchStep { Action = "type", Text = text, RefId = refId, X = x, Y = y,
                 ClearFirst = clearFirst, PressEnter = pressEnter, TextMode = textMode, NewlinePolicy = newlinePolicy,
                 AllowSubmit = allowSubmit, Verify = verify, Expect = expect }, window, mode, snapshotId);
+        if (!TryValidateExpect(expect, out var expectErr))
+            return Fail("type", "invalid_argument", expectErr!);
+        if (!TryValidateCoordSpace(coordSpace, out var normalizedCoordSpace, out var csErr))
+            return Fail("type", "invalid_argument", csErr!);
+        if (x.HasValue != y.HasValue)
+            return Fail("type", "invalid_argument", "Specify both x and y coordinates, or omit both.");
+
         if (TryGetGuardFailure("type", out var blocked, out bool bgLock, out _, expectedHudInstance))
         {
             RecordActionAudit(blocked, pinnedBinding);
@@ -838,7 +1106,7 @@ public sealed partial class PilotSession
         }
 
         bool requiresSnapshot = !string.IsNullOrWhiteSpace(refId) ||
-            (x.HasValue && y.HasValue && !string.Equals(coordSpace, "screen", StringComparison.OrdinalIgnoreCase));
+            (x.HasValue && y.HasValue && normalizedCoordSpace is not ("screen" or "window"));
         if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err, requiresSnapshot))
             return Fail("type", err!.Value.code, err.Value.message);
 
@@ -859,7 +1127,8 @@ public sealed partial class PilotSession
         }
         else if (x.HasValue && y.HasValue)
         {
-            var (sx, sy) = MapToScreen(x.Value, y.Value, coordSpace, ctx, deltaX, deltaY);
+            if (!TryMapToScreen(x.Value, y.Value, normalizedCoordSpace, binding, ctx, deltaX, deltaY, out int sx, out int sy, out var mapCode, out var mapMsg))
+                return Fail("type", mapCode!, mapMsg!);
             rect = new RectBox(sx - 2, sy - 2, 4, 4);
         }
 
@@ -929,7 +1198,7 @@ public sealed partial class PilotSession
         string? refId = null,
         int? x = null,
         int? y = null,
-        string coordSpace = "snapshot",
+        string? coordSpace = null,
         string? window = null,
         string? mode = null,
         string? snapshotId = null)
@@ -941,7 +1210,7 @@ public sealed partial class PilotSession
         string? refId,
         int? x,
         int? y,
-        string coordSpace,
+        string? coordSpace,
         string? window,
         string? mode,
         string? snapshotId,
@@ -950,6 +1219,11 @@ public sealed partial class PilotSession
         ForegroundExecutionContext? fgCtx)
     {
         if (_protection != null) return ProtectedDenied("scroll");
+        if (!TryValidateCoordSpace(coordSpace, out var normalizedCoordSpace, out var csErr))
+            return Fail("scroll", "invalid_argument", csErr!);
+        if (x.HasValue != y.HasValue)
+            return Fail("scroll", "invalid_argument", "Specify both x and y coordinates, or omit both.");
+
         if (TryGetGuardFailure("scroll", out var blocked, out bool bgLock, out _, expectedHudInstance))
         {
             RecordActionAudit(blocked, pinnedBinding);
@@ -957,7 +1231,7 @@ public sealed partial class PilotSession
         }
 
         bool requiresSnapshot = !string.IsNullOrWhiteSpace(refId) ||
-            (x.HasValue && y.HasValue && !string.Equals(coordSpace, "screen", StringComparison.OrdinalIgnoreCase));
+            (x.HasValue && y.HasValue && normalizedCoordSpace is not ("screen" or "window"));
         if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err, requiresSnapshot))
             return Fail("scroll", err!.Value.code, err.Value.message);
 
@@ -977,7 +1251,8 @@ public sealed partial class PilotSession
         }
         else if (x.HasValue && y.HasValue)
         {
-            (screenX, screenY) = MapToScreen(x.Value, y.Value, coordSpace, ctx, deltaX, deltaY);
+            if (!TryMapToScreen(x.Value, y.Value, normalizedCoordSpace, binding, ctx, deltaX, deltaY, out screenX, out screenY, out var mapCode, out var mapMsg))
+                return Fail("scroll", mapCode!, mapMsg!);
         }
         else if (ctx != null)
         {
@@ -1006,7 +1281,7 @@ public sealed partial class PilotSession
     public ActionResult Drag(
         int fromX, int fromY,
         int toX, int toY,
-        string coordSpace = "snapshot",
+        string? coordSpace = null,
         string? window = null,
         string? mode = null,
         string? snapshotId = null)
@@ -1015,7 +1290,7 @@ public sealed partial class PilotSession
     private ActionResult DragInternal(
         int fromX, int fromY,
         int toX, int toY,
-        string coordSpace,
+        string? coordSpace,
         string? window,
         string? mode,
         string? snapshotId,
@@ -1024,19 +1299,25 @@ public sealed partial class PilotSession
         ForegroundExecutionContext? fgCtx)
     {
         if (_protection != null) return ProtectedDenied("drag");
+        if (!TryValidateCoordSpace(coordSpace, out var normalizedCoordSpace, out var csErr))
+            return Fail("drag", "invalid_argument", csErr!);
+
         if (TryGetGuardFailure("drag", out var blocked, out bool bgLock, out _, expectedHudInstance))
         {
             RecordActionAudit(blocked, pinnedBinding);
             return blocked;
         }
 
-        bool requiresSnapshot = !string.Equals(coordSpace, "screen", StringComparison.OrdinalIgnoreCase);
+        bool requiresSnapshot = normalizedCoordSpace is not ("screen" or "window");
         if (!TryResolveTargetContext(snapshotId, window, pinnedBinding, out var binding, out var ctx, out var deltaX, out var deltaY, out var err, requiresSnapshot))
             return Fail("drag", err!.Value.code, err.Value.message);
 
         IntPtr targetHwnd = binding?.Hwnd ?? IntPtr.Zero;
-        var (fx, fy) = MapToScreen(fromX, fromY, coordSpace, ctx, deltaX, deltaY);
-        var (tx, ty) = MapToScreen(toX, toY, coordSpace, ctx, deltaX, deltaY);
+        if (!TryMapToScreen(fromX, fromY, normalizedCoordSpace, binding, ctx, deltaX, deltaY, out int fx, out int fy, out var fCode, out var fMsg))
+            return Fail("drag", fCode!, fMsg!);
+        if (!TryMapToScreen(toX, toY, normalizedCoordSpace, binding, ctx, deltaX, deltaY, out int tx, out int ty, out var tCode, out var tMsg))
+            return Fail("drag", tCode!, tMsg!);
+
         var res = Input.Drag(targetHwnd, fx, fy, tx, ty, mode ?? _defaultMode, bgLock, fgCtx);
         if (string.IsNullOrEmpty(res.TargetHwndHex) && binding != null) res.TargetHwndHex = binding.HwndHex;
         res.Verification ??= new VerificationResult { Status = res.Success ? "verified" : "failed", Method = "l0_delivery" };
@@ -1175,7 +1456,34 @@ public sealed partial class PilotSession
         var sw = Stopwatch.StartNew();
         if (_protection != null)
             return await ProtectedBatchAsync(steps, window, mode, snapshotId, snapshotAfter, finalSnapshotOptions, focusPolicy);
-        var batch = new BatchResult { TotalSteps = steps.Count };
+        var batch = new BatchResult { TotalSteps = steps?.Count ?? 0 };
+        if (steps == null)
+        {
+            batch.Success = false;
+            batch.ErrorCode = "invalid_argument";
+            batch.Retryable = false;
+            batch.MayHaveApplied = false;
+            batch.ForegroundImpact = "not_attempted";
+            batch.Message = "Argument 'steps' is required.";
+            batch.StepResults.Add(Fail("batch", "invalid_argument", batch.Message));
+            batch.ElapsedMs = sw.ElapsedMilliseconds;
+            return batch;
+        }
+
+        // 0. Pre-validate ALL batch steps upfront (M03/M04/M06/R08) so invalid steps NEVER execute earlier steps or touch focus/lease!
+        if (!TryValidateBatchStepsPreflight(steps, out string? preflightCode, out string? preflightMsg))
+        {
+            batch.Success = false;
+            batch.ErrorCode = preflightCode;
+            batch.Retryable = false;
+            batch.MayHaveApplied = false;
+            batch.ForegroundImpact = "not_attempted";
+            batch.Message = preflightMsg;
+            batch.StepResults.Add(Fail("batch", preflightCode!, preflightMsg!));
+            batch.ElapsedMs = sw.ElapsedMilliseconds;
+            return batch;
+        }
+
         var policy = focusPolicy ?? new FocusPolicy();
         bool isBatchFocusScope = string.Equals(policy.Scope, "batch", StringComparison.OrdinalIgnoreCase);
         bool wantConditionalRestore = string.Equals(policy.Restore, "if_safe", StringComparison.OrdinalIgnoreCase);
@@ -1195,10 +1503,15 @@ public sealed partial class PilotSession
 
         // 2. Pin ONE authoritative TargetBinding for ALL steps AND final snapshotAfter!
         bool batchRequiresSnapshot = steps.Any(s =>
-            !string.IsNullOrWhiteSpace(s.RefId) ||
-            (s.Action.ToLowerInvariant() is "click" or "type" or "scroll" or "drag" &&
-             (s.X.HasValue || s.Y.HasValue || s.ToX.HasValue || s.ToY.HasValue)));
-        if (!TryResolveTargetContext(snapshotId, window, pinnedBinding: null, out var pinnedBinding, out _, out _, out _, out var bindErr, batchRequiresSnapshot))
+        {
+            string act = (s.Action ?? string.Empty).Trim().ToLowerInvariant();
+            bool hasCoords = act is "click" or "type" or "scroll" or "drag" &&
+                (s.X.HasValue || s.Y.HasValue || s.FromX.HasValue || s.FromY.HasValue || s.ToX.HasValue || s.ToY.HasValue);
+            bool nonScreenNonWindow = !string.Equals(s.CoordSpace?.Trim(), "screen", StringComparison.OrdinalIgnoreCase) &&
+                                      !string.Equals(s.CoordSpace?.Trim(), "window", StringComparison.OrdinalIgnoreCase);
+            return !string.IsNullOrWhiteSpace(s.RefId) || (hasCoords && nonScreenNonWindow);
+        });
+        if (!TryResolveTargetContext(snapshotId, window, pinnedBinding: null, out var pinnedBinding, out var batchCtx, out _, out _, out var bindErr, batchRequiresSnapshot))
         {
             batch.Success = false;
             batch.ErrorCode = bindErr!.Value.code;
@@ -1210,9 +1523,74 @@ public sealed partial class PilotSession
 
         batch.BoundWindowHwndHex = pinnedBinding?.HwndHex;
 
-        // 3. Acquire optional Broker desktop exclusive lease + batch focus lease
+        // Save authoritative WindowIdentity before any side effects (preferring initial snapshot identity when provided)
+        WindowIdentity? pinnedIdentity = null;
+        if (pinnedBinding != null && pinnedBinding.Hwnd != IntPtr.Zero)
+        {
+            pinnedIdentity = batchCtx?.Identity != null && batchCtx.Binding != null && IsSameTarget(batchCtx.Binding, pinnedBinding)
+                ? batchCtx.Identity
+                : Windows.ReadIdentity(pinnedBinding.Hwnd);
+
+            if (CheckPinnedWindowStatus(pinnedBinding, pinnedIdentity, closedAsNotFound: false) is { } initPinDrift)
+            {
+                batch.Success = false;
+                batch.ErrorCode = initPinDrift.code;
+                batch.Retryable = false;
+                batch.MayHaveApplied = false;
+                batch.ForegroundImpact = "not_attempted";
+                batch.Message = initPinDrift.message;
+                batch.StepResults.Add(Fail("batch", initPinDrift.code, initPinDrift.message));
+                batch.ElapsedMs = sw.ElapsedMilliseconds;
+                return batch;
+            }
+        }
+
+        // 2b. Validate explicit coordinate reference frames for ALL steps BEFORE acquiring lease/focus or running step 0 (M09)!
+        if (!TryValidateBatchCoordinateFrames(steps, pinnedBinding, batchCtx, out string? frameErrCode, out string? frameErrMsg))
+        {
+            batch.Success = false;
+            batch.ErrorCode = frameErrCode;
+            batch.Retryable = false;
+            batch.MayHaveApplied = false;
+            batch.ForegroundImpact = "not_attempted";
+            batch.Message = frameErrMsg;
+            batch.StepResults.Add(Fail("batch", frameErrCode!, frameErrMsg!));
+            batch.ElapsedMs = sw.ElapsedMilliseconds;
+            return batch;
+        }
+
+        // M05: Empty batch returns immediately with zero leases, zero focus/window mutations, and zero captures (even if snapshotAfter=true).
+        if (steps.Count == 0)
+        {
+            batch.Success = true;
+            batch.CompletedSteps = 0;
+            batch.TotalSteps = 0;
+            batch.MayHaveApplied = false;
+            batch.ForegroundImpact = "not_attempted";
+            batch.Message = "Batch contained 0 steps; no actions, lease, or capture executed.";
+            batch.ElapsedMs = sw.ElapsedMilliseconds;
+            return batch;
+        }
+
+        // 2c. Validate caller-provided finalSnapshotOptions against pinned window binding BEFORE acquiring lease, focus, input, or capture!
+        if (snapshotAfter && pinnedBinding != null && finalSnapshotOptions != null &&
+            ValidateBatchFinalSnapshotOptions(finalSnapshotOptions, pinnedBinding, pinnedIdentity) is { } finOptErr)
+        {
+            batch.Success = false;
+            batch.ErrorCode = finOptErr.code;
+            batch.Retryable = false;
+            batch.MayHaveApplied = false;
+            batch.ForegroundImpact = "not_attempted";
+            batch.Message = finOptErr.message;
+            batch.StepResults.Add(Fail("batch", finOptErr.code, finOptErr.message));
+            batch.ElapsedMs = sw.ElapsedMilliseconds;
+            return batch;
+        }
+
+        // 3. Acquire optional Broker desktop exclusive lease + batch focus lease (M05: zero lease/focus calls for empty steps!)
         bool strictBgBatch = bgLock || string.Equals(mode ?? _defaultMode, "background", StringComparison.OrdinalIgnoreCase);
-        WindowInfoModel? originalFg = isBatchFocusScope ? Windows.GetForegroundWindowInfo() : null;
+        bool hasSteps = steps.Count > 0;
+        WindowInfoModel? originalFg = (hasSteps && isBatchFocusScope) ? Windows.GetForegroundWindowInfo() : null;
         bool focusWasChangedForBatch = false;
         bool userInterrupted = false;
         string? leasedId = null;
@@ -1220,7 +1598,7 @@ public sealed partial class PilotSession
         long? baselineUserEpoch = Ownership?.UserInputEpoch;
         var leaseClock = Stopwatch.StartNew();
 
-        if (!strictBgBatch && pinnedBinding != null && Hud.Enabled)
+        if (hasSteps && !strictBgBatch && pinnedBinding != null && Hud.Enabled)
         {
             var leaseResp = Hud.AcquireDesktopLease(pinnedBinding.Hwnd, pinnedBinding.ProcessId, pinnedBinding.ProcessName, maxLeaseMs);
             if (leaseResp == null)
@@ -1264,7 +1642,7 @@ public sealed partial class PilotSession
 
         try
         {
-            if (isBatchFocusScope && !strictBgBatch && pinnedBinding != null)
+            if (hasSteps && isBatchFocusScope && !strictBgBatch && pinnedBinding != null)
             {
                 if (abortOnUser && Ownership != null && baselineUserEpoch.HasValue && Ownership.HasUserIntervenedSince(baselineUserEpoch.Value))
                 {
@@ -1374,25 +1752,27 @@ public sealed partial class PilotSession
                     return AbortBatchUserInterrupted(batch, sw);
                 }
 
-                // Verify pinned window is still alive before each step
-                if (pinnedBinding != null && !Windows.IsWindowAlive(pinnedBinding.Hwnd, pinnedBinding.ProcessId))
+                // Verify pinned window is still alive and retains the exact same HWND/PID/WindowIdentity before each step
+                if (pinnedBinding != null && CheckPinnedWindowStatus(pinnedBinding, pinnedIdentity, closedAsNotFound: false) is { } midDrift)
                 {
-                    var closedErr = Fail(step.Action, "window_closed", $"Bound window {pinnedBinding.HwndHex} ({pinnedBinding.Title}) closed mid-batch.");
+                    var closedErr = Fail(step.Action, midDrift.code, midDrift.message);
                     batch.StepResults.Add(closedErr);
                     batch.Success = false;
                     batch.ErrorCode = closedErr.ErrorCode;
+                    batch.Retryable = false;
+                    if (batch.CompletedSteps > 0) batch.MayHaveApplied = true;
                     batch.Message = closedErr.Message;
                     batch.ElapsedMs = sw.ElapsedMilliseconds;
                     return batch;
                 }
 
-                ActionResult res = step.Action.ToLowerInvariant() switch
+                ActionResult res = step.Action.Trim().ToLowerInvariant() switch
                 {
-                    "click" => ClickInternal(step.RefId, step.X, step.Y, "snapshot", step.Button ?? "left", window, mode, snapshotId, step.Verify, step.Expect, pinnedBinding, hudInstanceId, fgCtx),
-                    "type" => TypeTextInternal(step.Text ?? "", step.RefId, step.X, step.Y, "snapshot", step.ClearFirst, step.PressEnter, window, mode, snapshotId, step.Verify, step.Expect, step.TextMode, step.NewlinePolicy, step.AllowSubmit, pinnedBinding, hudInstanceId, fgCtx),
+                    "click" => ClickInternal(step.RefId, step.X, step.Y, step.CoordSpace, step.Button ?? "left", window, mode, snapshotId, step.Verify, step.Expect, pinnedBinding, hudInstanceId, fgCtx),
+                    "type" => TypeTextInternal(step.Text ?? "", step.RefId, step.X, step.Y, step.CoordSpace, step.ClearFirst, step.PressEnter, window, mode, snapshotId, step.Verify, step.Expect, step.TextMode, step.NewlinePolicy, step.AllowSubmit, pinnedBinding, hudInstanceId, fgCtx),
                     "hotkey" => HotkeyInternal(step.Keys ?? "", window, mode, step.AllowSystemShortcut, snapshotId, pinnedBinding, hudInstanceId, fgCtx),
-                    "scroll" => ScrollInternal(step.Direction ?? "down", step.Amount, step.RefId, step.X, step.Y, "snapshot", window, mode, snapshotId, pinnedBinding, hudInstanceId, fgCtx),
-                    "drag" => DragInternal(step.X ?? 0, step.Y ?? 0, step.ToX ?? 0, step.ToY ?? 0, "snapshot", window, mode, snapshotId, pinnedBinding, hudInstanceId, fgCtx),
+                    "scroll" => ScrollInternal(step.Direction ?? "down", step.Amount, step.RefId, step.X, step.Y, step.CoordSpace, window, mode, snapshotId, pinnedBinding, hudInstanceId, fgCtx),
+                    "drag" => DragInternal(step.FromX ?? step.X!.Value, step.FromY ?? step.Y!.Value, step.ToX!.Value, step.ToY!.Value, step.CoordSpace, window, mode, snapshotId, pinnedBinding, hudInstanceId, fgCtx),
                     "wait" => await WaitInternalAsync(step.WaitForText, step.TimeoutMs, window, snapshotId, pinnedBinding, hudInstanceId),
                     "focus" => FocusTargetInternal(window, mode, snapshotId, pinnedBinding, hudInstanceId, brokerToken),
                     _ => Fail(step.Action, "unknown_action", $"Unknown batch action '{step.Action}'.")
@@ -1432,20 +1812,66 @@ public sealed partial class PilotSession
             batch.Success = true;
             if (snapshotAfter)
             {
-                // CRITICAL (B04): Always recapture the EXACT pinned batch binding with freshness='after_action'
-                // so a cached pre-action frame is NEVER mistaken for post-action verification!
-                var opts = finalSnapshotOptions ?? new SnapshotOptions
+                // Verify pinned window HWND/PID/WindowIdentity BEFORE final capture so closed windows (window_not_found)
+                // and recycled/re-created windows (window_identity_changed) are cleanly distinguished with zero captures.
+                if (pinnedBinding != null && CheckPinnedWindowStatus(pinnedBinding, pinnedIdentity, closedAsNotFound: true) is { } preFinalDrift)
                 {
-                    Window = pinnedBinding?.HwndHex ?? window ?? _latestEntry?.Binding?.HwndHex
-                };
-                if (pinnedBinding != null && string.IsNullOrWhiteSpace(opts.Window))
-                    opts.Window = pinnedBinding.HwndHex;
+                    batch.FinalSnapshot = SnapshotError(preFinalDrift.code, preFinalDrift.message, 0);
+                }
+                else
+                {
+                    // CRITICAL (B04): Always recapture the EXACT pinned batch binding with freshness='after_action'
+                    // using a cloned SnapshotOptions so the caller's original instance is never mutated.
+                    var opts = finalSnapshotOptions != null
+                        ? CloneSnapshotOptions(finalSnapshotOptions)
+                        : new SnapshotOptions();
+                    if (pinnedBinding != null)
+                    {
+                        opts.Window = pinnedBinding.HwndHex;
+                    }
+                    else if (string.IsNullOrWhiteSpace(opts.Window))
+                    {
+                        opts.Window = window ?? _latestEntry?.Binding?.HwndHex;
+                    }
 
-                opts.Freshness = "after_action";
-                opts.AfterQpcTicks = actionsCompletedQpc;
-                opts.AfterFrameSequence = prevFrameSeq;
+                    opts.Freshness = "after_action";
+                    opts.AfterQpcTicks = actionsCompletedQpc;
+                    opts.AfterFrameSequence = prevFrameSeq;
 
-                batch.FinalSnapshot = await SnapshotInternalAsync(opts, activeBatchToken: brokerToken);
+                    var finalSnapSw = Stopwatch.StartNew();
+                    try
+                    {
+                        batch.FinalSnapshot = await SnapshotInternalAsync(opts, activeBatchToken: brokerToken, pinnedBinding: pinnedBinding, pinnedIdentity: pinnedIdentity);
+                    }
+                    catch (Exception)
+                    {
+                        // M01: Convert unexpected final observation/capture exceptions into a redacted structured failure
+                        // while preserving delivered step results and ensuring finally releases desktop lease safely.
+                        batch.FinalSnapshot = SnapshotError(
+                            "snapshot_capture_failed",
+                            "Post-action observation failed due to a capture error.",
+                            finalSnapSw.ElapsedMilliseconds);
+                    }
+                }
+
+                if (batch.FinalSnapshot is { Success: false } snapFail)
+                {
+                    string snapErrCode = snapFail.ErrorCode ?? "snapshot_failed";
+                    string snapErrMsg = snapFail.ErrorMessage ?? "Post-action snapshot failed.";
+                    batch.Success = false;
+                    batch.ErrorCode = snapErrCode;
+                    batch.Retryable = false;
+                    if (batch.CompletedSteps > 0)
+                    {
+                        batch.MayHaveApplied = true;
+                        batch.Message = $"Batch delivered {batch.CompletedSteps}/{batch.TotalSteps} step(s), but post-action snapshot failed ({snapErrCode}): {snapErrMsg} Do not replay delivered steps.";
+                    }
+                    else
+                    {
+                        batch.MayHaveApplied = false;
+                        batch.Message = $"Post-action snapshot failed ({snapErrCode}): {snapErrMsg}";
+                    }
+                }
             }
             batch.ElapsedMs = sw.ElapsedMilliseconds;
             return batch;
@@ -1575,29 +2001,219 @@ public sealed partial class PilotSession
         _latestEntry = entry;
     }
 
-    private RectBox ResolveCropRect(SnapshotOptions options, CaptureFrame fullFrame)
+    private bool TryResolveCropRect(
+        SnapshotOptions options,
+        SnapshotCacheEntry? explicitSource,
+        WindowInfoModel? targetWin,
+        WindowIdentity? currentIdentity,
+        CaptureFrame fullFrame,
+        out RectBox localCrop,
+        out string? errorCode,
+        out string? errorMessage)
     {
-        int x = options.CropX ?? 0;
-        int y = options.CropY ?? 0;
-        int w = options.CropWidth ?? fullFrame.RawWidth;
-        int h = options.CropHeight ?? fullFrame.RawHeight;
+        localCrop = default;
+        errorCode = null;
+        errorMessage = null;
 
-        SnapshotCacheEntry? src = null;
-        if (!string.IsNullOrWhiteSpace(options.SourceSnapshotId))
-            _snapshotRing.TryGetValue(options.SourceSnapshotId.Trim(), out src);
-        else
-            src = _latestEntry;
-
-        if (src != null && src.Snapshot.CaptureBoundsScreen == fullFrame.BoundsScreen)
+        int inX = options.CropX ?? 0;
+        int inY = options.CropY ?? 0;
+        int inW = options.CropWidth ?? fullFrame.RawWidth;
+        int inH = options.CropHeight ?? fullFrame.RawHeight;
+        if (inX < 0 || inY < 0 || inW <= 0 || inH <= 0)
         {
-            x = (int)Math.Round(x * src.Snapshot.ScaleToScreenX);
-            y = (int)Math.Round(y * src.Snapshot.ScaleToScreenY);
-            w = (int)Math.Round(w * src.Snapshot.ScaleToScreenX);
-            h = (int)Math.Round(h * src.Snapshot.ScaleToScreenY);
+            errorCode = "invalid_argument";
+            errorMessage = "Crop coordinates must be non-negative and width/height must be positive.";
+            return false;
         }
 
-        return new RectBox(x, y, w, h);
+        SnapshotCacheEntry? src = explicitSource;
+        if (src == null && _latestEntry != null && !_latestEntry.DesktopSourceMetadataMissing)
+        {
+            bool targetMatches = targetWin != null
+                ? IsSameTarget(_latestEntry.Binding, targetWin.ToBinding()) &&
+                  (_latestEntry.Identity == null || currentIdentity == null || _latestEntry.Identity == currentIdentity)
+                : _latestEntry.Binding == null;
+            int latestBaseW = _latestEntry.SourceBaseBoundsAtCapture.Width > 0 ? _latestEntry.SourceBaseBoundsAtCapture.Width : _latestEntry.Snapshot.CaptureBoundsScreen.Width;
+            int latestBaseH = _latestEntry.SourceBaseBoundsAtCapture.Height > 0 ? _latestEntry.SourceBaseBoundsAtCapture.Height : _latestEntry.Snapshot.CaptureBoundsScreen.Height;
+            if (targetMatches && latestBaseW == fullFrame.RawWidth && latestBaseH == fullFrame.RawHeight)
+            {
+                src = _latestEntry;
+            }
+        }
+
+        if (src != null)
+        {
+            int srcBaseW = src.SourceBaseBoundsAtCapture.Width > 0 ? src.SourceBaseBoundsAtCapture.Width : src.Snapshot.CaptureBoundsScreen.Width;
+            int srcBaseH = src.SourceBaseBoundsAtCapture.Height > 0 ? src.SourceBaseBoundsAtCapture.Height : src.Snapshot.CaptureBoundsScreen.Height;
+            if (fullFrame.RawWidth != srcBaseW || fullFrame.RawHeight != srcBaseH)
+            {
+                errorCode = "window_resized";
+                errorMessage = $"Captured frame size changed from {srcBaseW}x{srcBaseH} to {fullFrame.RawWidth}x{fullFrame.RawHeight} since source snapshot '{src.Snapshot.SnapshotId}'. Take a fresh snapshot.";
+                return false;
+            }
+
+            int srcImgW = src.Snapshot.ImageWidth > 0 ? src.Snapshot.ImageWidth : src.Snapshot.CaptureBoundsScreen.Width;
+            int srcImgH = src.Snapshot.ImageHeight > 0 ? src.Snapshot.ImageHeight : src.Snapshot.CaptureBoundsScreen.Height;
+            if ((long)inX + inW > srcImgW || (long)inY + inH > srcImgH)
+            {
+                errorCode = "invalid_argument";
+                errorMessage = $"Crop region ({inX},{inY},{inW}x{inH}) exceeds source snapshot image bounds ({srcImgW}x{srcImgH}).";
+                return false;
+            }
+
+            double sx = src.ExactScaleToScreenX > 0 ? src.ExactScaleToScreenX : src.Snapshot.ScaleToScreenX;
+            double sy = src.ExactScaleToScreenY > 0 ? src.ExactScaleToScreenY : src.Snapshot.ScaleToScreenY;
+            int srcPhysW = src.Snapshot.CaptureBoundsScreen.Width;
+            int srcPhysH = src.Snapshot.CaptureBoundsScreen.Height;
+
+            int relX = (int)Math.Round(inX * sx);
+            int relY = (int)Math.Round(inY * sy);
+            int physW = (int)Math.Round(inW * sx);
+            int physH = (int)Math.Round(inH * sy);
+            if ((long)relX + physW > srcPhysW && (long)inX + inW <= srcImgW)
+                physW = srcPhysW - relX;
+            if ((long)relY + physH > srcPhysH && (long)inY + inH <= srcImgH)
+                physH = srcPhysH - relY;
+
+            if (relX < 0 || relY < 0 || physW <= 0 || physH <= 0 || (long)relX + physW > srcPhysW || (long)relY + physH > srcPhysH)
+            {
+                errorCode = "invalid_argument";
+                errorMessage = $"Scaled crop region ({relX},{relY},{physW}x{physH}) falls outside source snapshot bounds ({srcPhysW}x{srcPhysH}).";
+                return false;
+            }
+
+            long localXLong = (long)src.CropOffsetFromBaseX + relX;
+            long localYLong = (long)src.CropOffsetFromBaseY + relY;
+            if (localXLong < 0 || localYLong < 0 || localXLong + physW > fullFrame.RawWidth || localYLong + physH > fullFrame.RawHeight)
+            {
+                errorCode = "invalid_argument";
+                errorMessage = $"Nested crop region ({localXLong},{localYLong},{physW}x{physH}) exceeds captured frame bounds ({fullFrame.RawWidth}x{fullFrame.RawHeight}).";
+                return false;
+            }
+
+            localCrop = new RectBox((int)localXLong, (int)localYLong, physW, physH);
+            return true;
+        }
+
+        if ((long)inX + inW > fullFrame.RawWidth || (long)inY + inH > fullFrame.RawHeight)
+        {
+            errorCode = "invalid_argument";
+            errorMessage = $"Crop region ({inX},{inY},{inW}x{inH}) exceeds captured frame bounds ({fullFrame.RawWidth}x{fullFrame.RawHeight}).";
+            return false;
+        }
+
+        localCrop = new RectBox(inX, inY, inW, inH);
+        return true;
     }
+
+    private (string code, string message)? CheckPinnedWindowStatus(
+        TargetBinding pinnedBinding,
+        WindowIdentity? pinnedIdentity,
+        bool closedAsNotFound)
+    {
+        if (pinnedBinding.Hwnd == IntPtr.Zero) return null;
+
+        var cur = Windows.BuildWindowInfo(pinnedBinding.Hwnd);
+        if (cur == null || !Windows.IsWindowAlive(pinnedBinding.Hwnd, 0))
+        {
+            string code = closedAsNotFound ? "window_not_found" : "window_closed";
+            return (code, $"Bound window {pinnedBinding.HwndHex} ({pinnedBinding.Title}) is no longer available.");
+        }
+
+        if (cur.ProcessId != pinnedBinding.ProcessId || !Windows.IsWindowAlive(pinnedBinding.Hwnd, pinnedBinding.ProcessId))
+        {
+            return ("window_identity_changed",
+                $"Bound window {pinnedBinding.HwndHex} ({pinnedBinding.Title}) is now owned by PID {cur.ProcessId} instead of {pinnedBinding.ProcessId}.");
+        }
+
+        if (pinnedIdentity != null)
+        {
+            var curIdentity = Windows.ReadIdentity(pinnedBinding.Hwnd);
+            if (curIdentity != pinnedIdentity)
+            {
+                return ("window_identity_changed",
+                    $"Bound window {pinnedBinding.HwndHex} ({pinnedBinding.Title}) identity changed since batch binding.");
+            }
+        }
+
+        return null;
+    }
+
+    private (string code, string message)? ValidateBatchFinalSnapshotOptions(
+        SnapshotOptions finalOpts,
+        TargetBinding pinnedBinding,
+        WindowIdentity? pinnedIdentity)
+    {
+        if (finalOpts.FullScreen || finalOpts.MonitorIndex.HasValue)
+        {
+            return ("target_conflict",
+                $"finalSnapshotOptions cannot redirect window-bound batch ({pinnedBinding.HwndHex}) to fullScreen or a monitor.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(finalOpts.Window))
+        {
+            var finWin = Windows.ResolveWindow(finalOpts.Window);
+            if (finWin == null)
+            {
+                return ("window_not_found",
+                    $"finalSnapshotOptions.Window '{finalOpts.Window}' was not found.");
+            }
+            if (finWin.Hwnd != pinnedBinding.Hwnd ||
+                finWin.ProcessId != pinnedBinding.ProcessId ||
+                (pinnedIdentity != null && Windows.ReadIdentity(finWin.Hwnd) != pinnedIdentity))
+            {
+                return ("target_conflict",
+                    $"finalSnapshotOptions.Window '{finalOpts.Window}' ({finWin.HwndHex}) conflicts with pinned batch window {pinnedBinding.HwndHex} ({pinnedBinding.Title}).");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(finalOpts.SourceSnapshotId))
+        {
+            if (!_snapshotRing.TryGetValue(finalOpts.SourceSnapshotId.Trim(), out var finSrc))
+            {
+                return ("snapshot_expired",
+                    $"finalSnapshotOptions.SourceSnapshotId '{finalOpts.SourceSnapshotId}' is no longer in cache (last {MaxCachedSnapshots} kept).");
+            }
+            if (finSrc.Binding == null ||
+                !IsSameTarget(finSrc.Binding, pinnedBinding) ||
+                (pinnedIdentity != null && finSrc.Identity != null && finSrc.Identity != pinnedIdentity))
+            {
+                return ("target_conflict",
+                    $"finalSnapshotOptions.SourceSnapshotId '{finalOpts.SourceSnapshotId}' conflicts with pinned batch window {pinnedBinding.HwndHex} ({pinnedBinding.Title}).");
+            }
+        }
+
+        return null;
+    }
+
+    private static SnapshotOptions CloneSnapshotOptions(SnapshotOptions src) => new()
+    {
+        Window = src.Window,
+        FullScreen = src.FullScreen,
+        MonitorIndex = src.MonitorIndex,
+        CaptureMethod = src.CaptureMethod,
+        IncludeUia = src.IncludeUia,
+        IncludeOcr = src.IncludeOcr,
+        Annotate = src.Annotate,
+        ShowGrid = src.ShowGrid,
+        IncludeScreenshot = src.IncludeScreenshot,
+        Format = src.Format,
+        Quality = src.Quality,
+        MaxEdge = src.MaxEdge,
+        MaxElements = src.MaxElements,
+        MaxDepth = src.MaxDepth,
+        Query = src.Query,
+        SaveToPath = src.SaveToPath,
+        SourceSnapshotId = src.SourceSnapshotId,
+        CropX = src.CropX,
+        CropY = src.CropY,
+        CropWidth = src.CropWidth,
+        CropHeight = src.CropHeight,
+        Freshness = src.Freshness,
+        AfterQpcTicks = src.AfterQpcTicks,
+        AfterFrameSequence = src.AfterFrameSequence,
+        FreshnessTimeoutMs = src.FreshnessTimeoutMs
+    };
 
     private static bool IsSameTarget(TargetBinding? a, TargetBinding? b)
         => a != null && b != null && a.Hwnd == b.Hwnd && a.ProcessId == b.ProcessId;
@@ -2313,16 +2929,360 @@ public sealed partial class PilotSession
         };
     }
 
-    private static (int screenX, int screenY) MapToScreen(int x, int y, string coordSpace, SnapshotCacheEntry? ctx, int deltaX, int deltaY)
+    public static bool TryValidateExpect(ExpectSpec? expect, out string? error)
     {
-        if (string.Equals(coordSpace, "screen", StringComparison.OrdinalIgnoreCase) || ctx == null)
+        error = null;
+        if (expect == null) return true;
+
+        if (string.IsNullOrWhiteSpace(expect.Kind))
         {
-            return (x, y);
+            error = "expect.kind is required.";
+            return false;
         }
 
-        int sx = ctx.Snapshot.CaptureBoundsScreen.X + deltaX + (int)Math.Round(x * ctx.Snapshot.ScaleToScreenX);
-        int sy = ctx.Snapshot.CaptureBoundsScreen.Y + deltaY + (int)Math.Round(y * ctx.Snapshot.ScaleToScreenY);
-        return (sx, sy);
+        if (expect.TimeoutMs <= 0)
+        {
+            error = "expect.timeoutMs must be a positive integer.";
+            return false;
+        }
+
+        if (expect.EqualsValue != null && expect.Text != null)
+        {
+            error = "expect cannot specify both 'equals' and 'text' simultaneously.";
+            return false;
+        }
+
+        string kind = expect.Kind.Trim().ToLowerInvariant();
+        switch (kind)
+        {
+            case "toggle_state":
+                if (expect.Text != null || string.IsNullOrWhiteSpace(expect.EqualsValue))
+                {
+                    error = "expect kind 'toggle_state' requires a non-empty 'equals' value and must not set 'text'.";
+                    return false;
+                }
+                return true;
+
+            case "value_equals":
+                if (expect.EqualsValue == null && expect.Text == null)
+                {
+                    error = "expect kind 'value_equals' requires 'equals' or 'text'.";
+                    return false;
+                }
+                return true;
+
+            case "value_contains":
+                if (string.IsNullOrEmpty(expect.Text ?? expect.EqualsValue))
+                {
+                    error = "expect kind 'value_contains' requires a non-empty 'text' or 'equals' value.";
+                    return false;
+                }
+                return true;
+
+            case "text_appears":
+                if (expect.EqualsValue != null || string.IsNullOrWhiteSpace(expect.Text))
+                {
+                    error = "expect kind 'text_appears' requires a non-empty 'text' value and must not set 'equals'.";
+                    return false;
+                }
+                return true;
+
+            case "window_title_contains":
+                if (expect.EqualsValue != null || string.IsNullOrWhiteSpace(expect.Text))
+                {
+                    error = "expect kind 'window_title_contains' requires a non-empty 'text' value and must not set 'equals'.";
+                    return false;
+                }
+                return true;
+
+            case "focus_gained":
+                if (expect.EqualsValue != null || expect.Text != null)
+                {
+                    error = "expect kind 'focus_gained' does not accept 'equals' or 'text'.";
+                    return false;
+                }
+                return true;
+
+            default:
+                error = $"Unsupported expect kind '{expect.Kind}'.";
+                return false;
+        }
+    }
+
+    public static bool TryValidateCoordSpace(string? coordSpace, out string? normalized, out string? error)
+    {
+        normalized = null;
+        error = null;
+        if (coordSpace == null) return true;
+
+        string trimmed = coordSpace.Trim().ToLowerInvariant();
+        if (trimmed is "snapshot" or "screen" or "window")
+        {
+            normalized = trimmed;
+            return true;
+        }
+
+        error = $"Invalid coordSpace '{coordSpace}'. Expected 'snapshot', 'window', or 'screen'.";
+        return false;
+    }
+
+    public static bool TryResolveBatchDragStep(
+        BatchStep step,
+        out int fromX,
+        out int fromY,
+        out int toX,
+        out int toY,
+        out string? error)
+    {
+        fromX = 0;
+        fromY = 0;
+        toX = 0;
+        toY = 0;
+        error = null;
+
+        if (step.RefId != null || step.FromRefId != null || step.ToRefId != null)
+        {
+            error = "Drag does not support element references (refId/fromRefId/toRefId); specify explicit coordinates (fromX/fromY or x/y, plus toX/toY).";
+            return false;
+        }
+
+        bool hasFrom = step.FromX.HasValue || step.FromY.HasValue;
+        bool hasXY = step.X.HasValue || step.Y.HasValue;
+        if (hasFrom && hasXY)
+        {
+            error = "Conflicting drag start coordinates: specify either (fromX, fromY) or (x, y), not both.";
+            return false;
+        }
+
+        if (hasFrom)
+        {
+            if (!step.FromX.HasValue || !step.FromY.HasValue)
+            {
+                error = "Drag requires both fromX and fromY.";
+                return false;
+            }
+            fromX = step.FromX.Value;
+            fromY = step.FromY.Value;
+        }
+        else if (hasXY)
+        {
+            if (!step.X.HasValue || !step.Y.HasValue)
+            {
+                error = "Drag requires both x and y.";
+                return false;
+            }
+            fromX = step.X.Value;
+            fromY = step.Y.Value;
+        }
+        else
+        {
+            error = "Drag requires explicit start coordinates (fromX/fromY or x/y).";
+            return false;
+        }
+
+        if (!step.ToX.HasValue || !step.ToY.HasValue)
+        {
+            error = "Drag requires explicit end coordinates (toX and toY).";
+            return false;
+        }
+
+        toX = step.ToX.Value;
+        toY = step.ToY.Value;
+        return true;
+    }
+
+    private static bool TryValidateBatchStepsPreflight(
+        IReadOnlyList<BatchStep> steps,
+        out string? errorCode,
+        out string? errorMessage)
+    {
+        errorCode = null;
+        errorMessage = null;
+
+        for (int i = 0; i < steps.Count; i++)
+        {
+            var step = steps[i];
+            if (step == null)
+            {
+                errorCode = "invalid_argument";
+                errorMessage = $"steps[{i}] cannot be null.";
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(step.Action))
+            {
+                errorCode = "invalid_argument";
+                errorMessage = $"steps[{i}].action is required.";
+                return false;
+            }
+
+            string action = step.Action.Trim().ToLowerInvariant();
+            if (action is not ("click" or "type" or "hotkey" or "scroll" or "drag" or "wait" or "focus"))
+            {
+                errorCode = "unknown_action";
+                errorMessage = $"Unknown batch action '{step.Action}' at steps[{i}].";
+                return false;
+            }
+
+            if (!TryValidateCoordSpace(step.CoordSpace, out _, out string? csErr))
+            {
+                errorCode = "invalid_argument";
+                errorMessage = $"steps[{i}]: {csErr}";
+                return false;
+            }
+
+            if (step.Expect != null)
+            {
+                if (action is not ("click" or "type"))
+                {
+                    errorCode = "invalid_argument";
+                    errorMessage = $"steps[{i}]: 'expect' is only supported on 'click' and 'type' steps, not '{action}'.";
+                    return false;
+                }
+                if (!TryValidateExpect(step.Expect, out string? expErr))
+                {
+                    errorCode = "invalid_argument";
+                    errorMessage = $"steps[{i}]: {expErr}";
+                    return false;
+                }
+            }
+
+            switch (action)
+            {
+                case "click":
+                    if (string.IsNullOrWhiteSpace(step.RefId) && (!step.X.HasValue || !step.Y.HasValue))
+                    {
+                        errorCode = "invalid_argument";
+                        errorMessage = $"steps[{i}]: click requires either refId or both (x, y) coordinates.";
+                        return false;
+                    }
+                    break;
+
+                case "type":
+                case "scroll":
+                    if (step.X.HasValue != step.Y.HasValue)
+                    {
+                        errorCode = "invalid_argument";
+                        errorMessage = $"steps[{i}]: {action} requires both x and y when coordinates are specified.";
+                        return false;
+                    }
+                    break;
+
+                case "drag":
+                    if (!TryResolveBatchDragStep(step, out _, out _, out _, out _, out string? dragErr))
+                    {
+                        errorCode = "invalid_argument";
+                        errorMessage = $"steps[{i}]: {dragErr}";
+                        return false;
+                    }
+                    break;
+            }
+        }
+
+        return true;
+    }
+
+    private bool TryValidateBatchCoordinateFrames(
+        IReadOnlyList<BatchStep> steps,
+        TargetBinding? pinnedBinding,
+        SnapshotCacheEntry? batchCtx,
+        out string? errorCode,
+        out string? errorMessage)
+    {
+        errorCode = null;
+        errorMessage = null;
+
+        for (int i = 0; i < steps.Count; i++)
+        {
+            var step = steps[i];
+            if (step.CoordSpace == null) continue;
+
+            string action = step.Action.Trim().ToLowerInvariant();
+            bool usesCoordinates = action switch
+            {
+                "drag" => true,
+                "click" or "type" or "scroll" => string.IsNullOrWhiteSpace(step.RefId) && step.X.HasValue && step.Y.HasValue,
+                _ => false
+            };
+            if (!usesCoordinates) continue;
+
+            string cs = step.CoordSpace.Trim().ToLowerInvariant();
+            if (cs == "snapshot" && batchCtx == null)
+            {
+                errorCode = "snapshot_required";
+                errorMessage = $"steps[{i}]: coordSpace='snapshot' requires an active snapshot for the target window. Take a snapshot first or specify coordSpace='screen' or 'window'.";
+                return false;
+            }
+            if (cs == "window" && (pinnedBinding == null || Windows.BuildWindowInfo(pinnedBinding.Hwnd) == null))
+            {
+                errorCode = "window_not_found";
+                errorMessage = $"steps[{i}]: coordSpace='window' requires a live target window.";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private bool TryMapToScreen(
+        int x,
+        int y,
+        string? normalizedCoordSpace,
+        TargetBinding? binding,
+        SnapshotCacheEntry? ctx,
+        int deltaX,
+        int deltaY,
+        out int screenX,
+        out int screenY,
+        out string? errorCode,
+        out string? errorMessage)
+    {
+        screenX = x;
+        screenY = y;
+        errorCode = null;
+        errorMessage = null;
+
+        if (normalizedCoordSpace == "screen")
+        {
+            return true;
+        }
+
+        if (normalizedCoordSpace == "window")
+        {
+            var winInfo = binding != null ? Windows.BuildWindowInfo(binding.Hwnd) : null;
+            if (winInfo == null)
+            {
+                errorCode = "window_not_found";
+                errorMessage = "coordSpace='window' requires a live target window.";
+                return false;
+            }
+            screenX = winInfo.Bounds.X + x;
+            screenY = winInfo.Bounds.Y + y;
+            return true;
+        }
+
+        if (normalizedCoordSpace == "snapshot")
+        {
+            if (ctx == null)
+            {
+                errorCode = "snapshot_required";
+                errorMessage = "coordSpace='snapshot' requires an active snapshot for the target window. Take a snapshot first or specify coordSpace='screen' or 'window'.";
+                return false;
+            }
+            screenX = ctx.Snapshot.CaptureBoundsScreen.X + deltaX + (int)Math.Round(x * ctx.Snapshot.ScaleToScreenX);
+            screenY = ctx.Snapshot.CaptureBoundsScreen.Y + deltaY + (int)Math.Round(y * ctx.Snapshot.ScaleToScreenY);
+            return true;
+        }
+
+        // Omitted coordSpace (historical default): use snapshot frame if available, otherwise raw coordinates.
+        if (ctx == null)
+        {
+            return true;
+        }
+
+        screenX = ctx.Snapshot.CaptureBoundsScreen.X + deltaX + (int)Math.Round(x * ctx.Snapshot.ScaleToScreenX);
+        screenY = ctx.Snapshot.CaptureBoundsScreen.Y + deltaY + (int)Math.Round(y * ctx.Snapshot.ScaleToScreenY);
+        return true;
     }
 
     public static string BuildCompactSummary(List<UiElementInfo> elements, int imgW, int imgH, double scaleX, double scaleY)

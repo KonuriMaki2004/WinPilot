@@ -9,5 +9,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\WinPilot.Core\WinPilot.Core.csproj" />
+    <ProjectReference Include="..\..\src\WinPilot\WinPilot.csproj" />
   </ItemGroup>
 </Project>

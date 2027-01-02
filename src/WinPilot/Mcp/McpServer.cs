@@ -176,7 +176,7 @@ public sealed partial class McpServer
                         ["refId"] = Prop("string", "Element ref ID (e.g. 'e4', 'o2')."),
                         ["x"] = Prop("integer", "X coordinate (snapshot image px by default)."),
                         ["y"] = Prop("integer", "Y coordinate (snapshot image px by default)."),
-                        ["coordSpace"] = Prop("string", "'snapshot' (default) or 'screen'."),
+                        ["coordSpace"] = Prop("string", "'snapshot' (default when a snapshot exists), 'window', or 'screen'."),
                         ["button"] = Prop("string", "'left' (default), 'right', 'middle', or 'double'."),
                         ["window"] = Prop("string", "Optional target window selector."),
                         ["snapshotId"] = Prop("string", "Optional snapshotId (keeps last 6 snapshots for multi-window workflows)."),
@@ -202,7 +202,7 @@ public sealed partial class McpServer
                         ["refId"] = Prop("string", "Optional target element ref ID."),
                         ["x"] = Prop("integer", "Optional X coordinate."),
                         ["y"] = Prop("integer", "Optional Y coordinate."),
-                        ["coordSpace"] = Prop("string", "'snapshot' (default) or 'screen'."),
+                        ["coordSpace"] = Prop("string", "'snapshot' (default when a snapshot exists), 'window', or 'screen'."),
                         ["clearFirst"] = Prop("boolean", "Clear existing content first (default false)."),
                         ["pressEnter"] = Prop("boolean", "Press Enter after typing (default false)."),
                         ["textMode"] = Prop("string", "Write verification semantics: 'insert' (default), 'replace', or 'append'."),
@@ -248,7 +248,7 @@ public sealed partial class McpServer
                         ["refId"] = Prop("string", "Optional scrollable ref ID."),
                         ["x"] = Prop("integer", "Optional X coordinate."),
                         ["y"] = Prop("integer", "Optional Y coordinate."),
-                        ["coordSpace"] = Prop("string", "'snapshot' (default) or 'screen'."),
+                        ["coordSpace"] = Prop("string", "'snapshot' (default when a snapshot exists), 'window', or 'screen'."),
                         ["window"] = Prop("string", "Optional target window selector."),
                         ["snapshotId"] = Prop("string", "Optional snapshotId."),
                         ["mode"] = Prop("string", "'auto' (default), 'background', or 'foreground'.")
@@ -267,7 +267,7 @@ public sealed partial class McpServer
                         ["fromY"] = Prop("integer", "Start Y."),
                         ["toX"] = Prop("integer", "End X."),
                         ["toY"] = Prop("integer", "End Y."),
-                        ["coordSpace"] = Prop("string", "'snapshot' (default) or 'screen'."),
+                        ["coordSpace"] = Prop("string", "'snapshot' (default when a snapshot exists), 'window', or 'screen'."),
                         ["window"] = Prop("string", "Optional target window selector."),
                         ["snapshotId"] = Prop("string", "Optional snapshotId."),
                         ["mode"] = Prop("string", "'auto' (default) or 'foreground'.")
@@ -358,7 +358,7 @@ public sealed partial class McpServer
         return new JsonObject { ["tools"] = tools };
     }
 
-    private async Task<JsonNode> HandleToolCallAsync(JsonObject? @params)
+    public async Task<JsonNode> HandleToolCallAsync(JsonObject? @params)
     {
         string name = @params?["name"]?.GetValue<string>() ?? string.Empty;
         JsonObject args = @params?["arguments"] as JsonObject ?? new JsonObject();
@@ -435,35 +435,53 @@ public sealed partial class McpServer
 
     private JsonNode CallClick(JsonObject args)
     {
+        if (!TryGetOptionalInt(args, "x", out int? x, out string? xErr))
+            return InvalidArgumentToolResult("click", xErr!);
+        if (!TryGetOptionalInt(args, "y", out int? y, out string? yErr))
+            return InvalidArgumentToolResult("click", yErr!);
+        if (!TryGetOptionalString(args, "coordSpace", out string? coordSpace, out string? csErr))
+            return InvalidArgumentToolResult("click", csErr!);
+        if (!TryParseExpect(args, out ExpectSpec? expect, out string? expErr, validateSemantics: _session.ProtectedWindow == null))
+            return InvalidArgumentToolResult("click", expErr!);
+
         var res = _session.Click(
             refId: Str(args, "refId"),
-            x: IntOpt(args, "x"),
-            y: IntOpt(args, "y"),
-            coordSpace: Str(args, "coordSpace") ?? "snapshot",
+            x: x,
+            y: y,
+            coordSpace: coordSpace,
             button: Str(args, "button") ?? "left",
             window: Str(args, "window"),
             mode: Str(args, "mode"),
             snapshotId: Str(args, "snapshotId"),
             verify: Str(args, "verify"),
-            expect: ParseExpect(args));
+            expect: expect);
         return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: !res.Success);
     }
 
     private JsonNode CallType(JsonObject args)
     {
+        if (!TryGetOptionalInt(args, "x", out int? x, out string? xErr))
+            return InvalidArgumentToolResult("type", xErr!);
+        if (!TryGetOptionalInt(args, "y", out int? y, out string? yErr))
+            return InvalidArgumentToolResult("type", yErr!);
+        if (!TryGetOptionalString(args, "coordSpace", out string? coordSpace, out string? csErr))
+            return InvalidArgumentToolResult("type", csErr!);
+        if (!TryParseExpect(args, out ExpectSpec? expect, out string? expErr, validateSemantics: _session.ProtectedWindow == null))
+            return InvalidArgumentToolResult("type", expErr!);
+
         var res = _session.TypeText(
             text: Str(args, "text") ?? "",
             refId: Str(args, "refId"),
-            x: IntOpt(args, "x"),
-            y: IntOpt(args, "y"),
-            coordSpace: Str(args, "coordSpace") ?? "snapshot",
+            x: x,
+            y: y,
+            coordSpace: coordSpace,
             clearFirst: Bool(args, "clearFirst", false),
             pressEnter: Bool(args, "pressEnter", false),
             window: Str(args, "window"),
             mode: Str(args, "mode"),
             snapshotId: Str(args, "snapshotId"),
             verify: Str(args, "verify"),
-            expect: ParseExpect(args),
+            expect: expect,
             textMode: Str(args, "textMode"),
             newlinePolicy: Str(args, "newlinePolicy"),
             allowSubmit: Bool(args, "allowSubmit", false));
@@ -483,13 +501,20 @@ public sealed partial class McpServer
 
     private JsonNode CallScroll(JsonObject args)
     {
+        if (!TryGetOptionalInt(args, "x", out int? x, out string? xErr))
+            return InvalidArgumentToolResult("scroll", xErr!);
+        if (!TryGetOptionalInt(args, "y", out int? y, out string? yErr))
+            return InvalidArgumentToolResult("scroll", yErr!);
+        if (!TryGetOptionalString(args, "coordSpace", out string? coordSpace, out string? csErr))
+            return InvalidArgumentToolResult("scroll", csErr!);
+
         var res = _session.Scroll(
             direction: Str(args, "direction") ?? "down",
             amount: Int(args, "amount", 3),
             refId: Str(args, "refId"),
-            x: IntOpt(args, "x"),
-            y: IntOpt(args, "y"),
-            coordSpace: Str(args, "coordSpace") ?? "snapshot",
+            x: x,
+            y: y,
+            coordSpace: coordSpace,
             window: Str(args, "window"),
             mode: Str(args, "mode"),
             snapshotId: Str(args, "snapshotId"));
@@ -498,12 +523,27 @@ public sealed partial class McpServer
 
     private JsonNode CallDrag(JsonObject args)
     {
+        if (HasNonNullProperty(args, "refId") || HasNonNullProperty(args, "fromRefId") || HasNonNullProperty(args, "toRefId"))
+            return InvalidArgumentToolResult("drag", "Drag does not support element references (refId/fromRefId/toRefId); specify explicit fromX, fromY, toX, toY.");
+        if (HasNonNullProperty(args, "x") || HasNonNullProperty(args, "y"))
+            return InvalidArgumentToolResult("drag", "winpilot_drag requires fromX, fromY, toX, toY; do not pass conflicting x/y aliases.");
+        if (!TryGetRequiredInt(args, "fromX", out int fromX, out string? fxErr))
+            return InvalidArgumentToolResult("drag", fxErr!);
+        if (!TryGetRequiredInt(args, "fromY", out int fromY, out string? fyErr))
+            return InvalidArgumentToolResult("drag", fyErr!);
+        if (!TryGetRequiredInt(args, "toX", out int toX, out string? txErr))
+            return InvalidArgumentToolResult("drag", txErr!);
+        if (!TryGetRequiredInt(args, "toY", out int toY, out string? tyErr))
+            return InvalidArgumentToolResult("drag", tyErr!);
+        if (!TryGetOptionalString(args, "coordSpace", out string? coordSpace, out string? csErr))
+            return InvalidArgumentToolResult("drag", csErr!);
+
         var res = _session.Drag(
-            fromX: Int(args, "fromX", 0),
-            fromY: Int(args, "fromY", 0),
-            toX: Int(args, "toX", 0),
-            toY: Int(args, "toY", 0),
-            coordSpace: Str(args, "coordSpace") ?? "snapshot",
+            fromX: fromX,
+            fromY: fromY,
+            toX: toX,
+            toY: toY,
+            coordSpace: coordSpace,
             window: Str(args, "window"),
             mode: Str(args, "mode"),
             snapshotId: Str(args, "snapshotId"));
@@ -512,10 +552,21 @@ public sealed partial class McpServer
 
     private async Task<JsonNode> CallBatchAsync(JsonObject args)
     {
-        var stepsNode = args["steps"] as JsonArray;
-        var steps = stepsNode != null
-            ? JsonSerializer.Deserialize<List<BatchStep>>(stepsNode.ToJsonString(), JsonOpts) ?? new()
-            : new List<BatchStep>();
+        if (!args.TryGetPropertyValue("steps", out JsonNode? rawSteps) || rawSteps is not JsonArray stepsNode)
+        {
+            return BuildBatchMcpResult(BatchValidationError("invalid_argument", "Argument 'steps' is required and must be an array.", 0));
+        }
+
+        if (!TryParseFocusPolicy(args, out FocusPolicy? focusPolicy, out string? fpErr))
+        {
+            return BuildBatchMcpResult(BatchValidationError("invalid_argument", fpErr!, stepsNode.Count));
+        }
+
+        bool ordinaryMode = _session.ProtectedWindow == null;
+        if (!TryParseBatchStepsArray(stepsNode, ordinaryMode, out var steps, out string? parseErr, out int totalSteps))
+        {
+            return BuildBatchMcpResult(BatchValidationError("invalid_argument", parseErr!, totalSteps));
+        }
 
         var result = await _session.ExecuteBatchAsync(
             steps,
@@ -523,10 +574,25 @@ public sealed partial class McpServer
             mode: Str(args, "mode"),
             snapshotAfter: Bool(args, "snapshotAfter", true),
             snapshotId: Str(args, "snapshotId"),
-            focusPolicy: ParseFocusPolicy(args));
+            focusPolicy: focusPolicy);
 
+        return BuildBatchMcpResult(result);
+    }
+
+    private static JsonNode BuildBatchMcpResult(BatchResult result)
+    {
         var content = new JsonArray();
         var sb = new StringBuilder();
+        var finalSnapshotError = result.FinalSnapshot is { Success: false } snapFail
+            ? new
+            {
+                success = false,
+                errorCode = snapFail.ErrorCode ?? "snapshot_failed",
+                message = snapFail.ErrorMessage ?? "Snapshot failed.",
+                ms = snapFail.ElapsedMs
+            }
+            : null;
+
         var header = new
         {
             result.Success,
@@ -542,7 +608,8 @@ public sealed partial class McpServer
             result.BoundWindowHwndHex,
             result.LeaseEpoch,
             result.ElapsedMs,
-            steps = result.StepResults.Select(s => new { s.Action, s.Success, s.Delivery, s.ErrorCode, s.SuspectedCause, s.Retryable, s.FocusRestored, s.CursorRestored, s.TargetHwndHex, s.Verification, s.ElapsedMs, s.Message, s.ForegroundImpact, s.MayHaveApplied, s.BackgroundEpoch })
+            steps = result.StepResults.Select(s => new { s.Action, s.Success, s.Delivery, s.ErrorCode, s.SuspectedCause, s.Retryable, s.FocusRestored, s.CursorRestored, s.TargetHwndHex, s.Verification, s.ElapsedMs, s.Message, s.ForegroundImpact, s.MayHaveApplied, s.BackgroundEpoch }),
+            finalSnapshot = finalSnapshotError
         };
         sb.AppendLine(JsonSerializer.Serialize(header, JsonOpts));
 
@@ -721,19 +788,363 @@ public sealed partial class McpServer
         };
     }
 
-    private static ExpectSpec? ParseExpect(JsonObject args)
+    private static bool HasNonNullProperty(JsonObject obj, string key)
+        => obj.TryGetPropertyValue(key, out JsonNode? node) && node != null;
+
+    private static bool TryGetStrictInt(JsonNode? node, out int value)
     {
-        if (args["expect"] is not JsonObject expObj) return null;
-        try { return JsonSerializer.Deserialize<ExpectSpec>(expObj.ToJsonString(), JsonOpts); }
-        catch { return null; }
+        value = 0;
+        if (node is not JsonValue val) return false;
+        if (val.TryGetValue<int>(out value)) return true;
+        if (val.TryGetValue<long>(out long l) && l >= int.MinValue && l <= int.MaxValue)
+        {
+            value = (int)l;
+            return true;
+        }
+        return false;
     }
 
-    private static FocusPolicy? ParseFocusPolicy(JsonObject args)
+    private static bool TryGetOptionalInt(JsonObject obj, string key, out int? value, out string? error)
     {
-        if (args["focusPolicy"] is not JsonObject fpObj) return null;
-        try { return JsonSerializer.Deserialize<FocusPolicy>(fpObj.ToJsonString(), JsonOpts); }
-        catch { return null; }
+        value = null;
+        error = null;
+        if (!obj.TryGetPropertyValue(key, out JsonNode? node) || node == null) return true;
+        if (TryGetStrictInt(node, out int parsed))
+        {
+            value = parsed;
+            return true;
+        }
+        error = $"Argument '{key}' must be an integer.";
+        return false;
     }
+
+    private static bool TryGetRequiredInt(JsonObject obj, string key, out int value, out string? error)
+    {
+        value = 0;
+        error = null;
+        if (!obj.TryGetPropertyValue(key, out JsonNode? node) || node == null)
+        {
+            error = $"Missing required integer argument '{key}'.";
+            return false;
+        }
+        if (TryGetStrictInt(node, out value)) return true;
+        error = $"Argument '{key}' must be an integer.";
+        return false;
+    }
+
+    private static bool TryGetOptionalString(JsonObject obj, string key, out string? value, out string? error)
+    {
+        value = null;
+        error = null;
+        if (!obj.TryGetPropertyValue(key, out JsonNode? node) || node == null) return true;
+        if (node is JsonValue val && val.TryGetValue<string>(out value)) return true;
+        error = $"Argument '{key}' must be a string.";
+        return false;
+    }
+
+    public static bool TryParseStandaloneExpectJson(string rawJson, out ExpectSpec? expect, out string? error)
+    {
+        expect = null;
+        error = null;
+        JsonNode? parsed;
+        try
+        {
+            parsed = JsonNode.Parse(rawJson);
+        }
+        catch (JsonException ex)
+        {
+            error = $"Invalid expect JSON: {ex.Message}";
+            return false;
+        }
+
+        var wrapper = new JsonObject { ["expect"] = parsed };
+        return TryParseExpect(wrapper, out expect, out error, validateSemantics: true, fieldPath: "expect");
+    }
+
+    public static bool TryParseBatchStepsJson(
+        string rawJson,
+        bool validateSemantics,
+        out List<BatchStep> steps,
+        out string? error,
+        out int totalSteps)
+    {
+        steps = new List<BatchStep>();
+        error = null;
+        totalSteps = 0;
+
+        JsonNode? root;
+        try
+        {
+            root = JsonNode.Parse(rawJson);
+        }
+        catch (JsonException ex)
+        {
+            error = $"Invalid batch steps JSON: {ex.Message}";
+            return false;
+        }
+
+        if (root is not JsonArray stepsNode)
+        {
+            error = "Argument 'steps' must be a JSON array.";
+            return false;
+        }
+
+        return TryParseBatchStepsArray(stepsNode, validateSemantics, out steps, out error, out totalSteps);
+    }
+
+    private static bool TryParseBatchStepsArray(
+        JsonArray stepsNode,
+        bool validateSemantics,
+        out List<BatchStep> steps,
+        out string? error,
+        out int totalSteps)
+    {
+        steps = new List<BatchStep>(stepsNode.Count);
+        error = null;
+        totalSteps = stepsNode.Count;
+
+        for (int i = 0; i < stepsNode.Count; i++)
+        {
+            if (stepsNode[i] is not JsonObject stepObj)
+            {
+                error = $"steps[{i}] must be an object.";
+                return false;
+            }
+
+            if (!TryParseExpect(stepObj, out ExpectSpec? parsedExpect, out string? expErr, validateSemantics: validateSemantics, fieldPath: $"steps[{i}].expect"))
+            {
+                error = expErr;
+                return false;
+            }
+
+            if (validateSemantics && !TryValidateRawBatchStep(stepObj, i, out string? stepErr))
+            {
+                error = stepErr;
+                return false;
+            }
+
+            BatchStep? step;
+            try
+            {
+                step = JsonSerializer.Deserialize<BatchStep>(stepObj.ToJsonString(), JsonOpts);
+            }
+            catch (JsonException ex)
+            {
+                error = $"steps[{i}] has invalid field types: {ex.Message}";
+                return false;
+            }
+
+            if (step == null)
+            {
+                error = $"steps[{i}] could not be parsed.";
+                return false;
+            }
+
+            step.Expect = parsedExpect;
+            steps.Add(step);
+        }
+
+        return true;
+    }
+
+    internal static bool TryParseExpect(
+        JsonObject args,
+        out ExpectSpec? expect,
+        out string? error,
+        bool validateSemantics = true,
+        string fieldPath = "expect")
+    {
+        expect = null;
+        error = null;
+        if (!args.TryGetPropertyValue("expect", out JsonNode? node))
+            return true;
+
+        if (node is not JsonObject expObj)
+        {
+            error = $"{fieldPath} must be an object (omit '{fieldPath}' if no expectation is needed).";
+            return false;
+        }
+
+        foreach (var kv in expObj)
+        {
+            if (kv.Key is not ("kind" or "equals" or "text" or "timeoutMs"))
+            {
+                error = $"{fieldPath} contains unsupported property '{kv.Key}'.";
+                return false;
+            }
+        }
+
+        if (!expObj.TryGetPropertyValue("kind", out JsonNode? kindNode) || kindNode == null ||
+            kindNode is not JsonValue kindVal || !kindVal.TryGetValue<string>(out string? kind) ||
+            string.IsNullOrWhiteSpace(kind))
+        {
+            error = $"{fieldPath}.kind is required and must be a non-empty string.";
+            return false;
+        }
+
+        string? equalsValue = null;
+        if (expObj.TryGetPropertyValue("equals", out JsonNode? eqNode))
+        {
+            if (eqNode is not JsonValue eqVal || !eqVal.TryGetValue<string>(out equalsValue))
+            {
+                error = $"{fieldPath}.equals must be a string.";
+                return false;
+            }
+        }
+
+        string? textValue = null;
+        if (expObj.TryGetPropertyValue("text", out JsonNode? txtNode))
+        {
+            if (txtNode is not JsonValue txtVal || !txtVal.TryGetValue<string>(out textValue))
+            {
+                error = $"{fieldPath}.text must be a string.";
+                return false;
+            }
+        }
+
+        int timeoutMs = 1200;
+        if (expObj.TryGetPropertyValue("timeoutMs", out JsonNode? toNode))
+        {
+            if (toNode == null || !TryGetStrictInt(toNode, out timeoutMs) || (validateSemantics && timeoutMs <= 0))
+            {
+                error = $"{fieldPath}.timeoutMs must be a positive integer.";
+                return false;
+            }
+        }
+
+        var candidate = new ExpectSpec
+        {
+            Kind = kind,
+            EqualsValue = equalsValue,
+            Text = textValue,
+            TimeoutMs = timeoutMs
+        };
+
+        if (validateSemantics && !PilotSession.TryValidateExpect(candidate, out string? semanticErr))
+        {
+            error = $"{fieldPath}: {semanticErr}";
+            return false;
+        }
+
+        expect = candidate;
+        return true;
+    }
+
+    private static bool TryParseFocusPolicy(JsonObject args, out FocusPolicy? policy, out string? error)
+    {
+        policy = null;
+        error = null;
+        if (!args.TryGetPropertyValue("focusPolicy", out JsonNode? node) || node == null)
+            return true;
+
+        if (node is not JsonObject fpObj)
+        {
+            error = "Argument 'focusPolicy' must be an object.";
+            return false;
+        }
+
+        try
+        {
+            policy = JsonSerializer.Deserialize<FocusPolicy>(fpObj.ToJsonString(), JsonOpts);
+            if (policy == null)
+            {
+                error = "Argument 'focusPolicy' could not be parsed.";
+                return false;
+            }
+            return true;
+        }
+        catch (JsonException ex)
+        {
+            error = $"Argument 'focusPolicy' is invalid: {ex.Message}";
+            return false;
+        }
+    }
+
+    private static bool TryValidateRawBatchStep(JsonObject stepObj, int index, out string? error)
+    {
+        error = null;
+        if (!stepObj.TryGetPropertyValue("action", out JsonNode? actNode) || actNode == null ||
+            actNode is not JsonValue actVal || !actVal.TryGetValue<string>(out string? actionRaw) ||
+            string.IsNullOrWhiteSpace(actionRaw))
+        {
+            error = $"steps[{index}].action is required and must be a non-empty string.";
+            return false;
+        }
+
+        string action = actionRaw.Trim().ToLowerInvariant();
+        if (!TryGetOptionalString(stepObj, "coordSpace", out string? coordSpace, out string? csTypeErr))
+        {
+            error = $"steps[{index}]: {csTypeErr}";
+            return false;
+        }
+        if (!PilotSession.TryValidateCoordSpace(coordSpace, out _, out string? csValErr))
+        {
+            error = $"steps[{index}]: {csValErr}";
+            return false;
+        }
+
+        foreach (string coordKey in new[] { "x", "y", "fromX", "fromY", "toX", "toY" })
+        {
+            if (!TryGetOptionalInt(stepObj, coordKey, out _, out string? cErr))
+            {
+                error = $"steps[{index}]: {cErr}";
+                return false;
+            }
+        }
+
+        if (action == "drag")
+        {
+            if (HasNonNullProperty(stepObj, "refId") || HasNonNullProperty(stepObj, "fromRefId") || HasNonNullProperty(stepObj, "toRefId"))
+            {
+                error = $"steps[{index}]: Drag does not support element references (refId/fromRefId/toRefId); specify explicit coordinates (fromX/fromY or x/y, plus toX/toY).";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static JsonNode InvalidArgumentToolResult(string action, string message)
+    {
+        var res = new ActionResult
+        {
+            Success = false,
+            Action = action,
+            Delivery = "error",
+            ErrorCode = "invalid_argument",
+            Retryable = false,
+            MayHaveApplied = false,
+            ForegroundImpact = "not_attempted",
+            Message = message
+        };
+        return TextResult(JsonSerializer.Serialize(res, JsonOpts), isError: true);
+    }
+
+    public static BatchResult BatchValidationError(string errorCode, string message, int totalSteps) => new()
+    {
+        Success = false,
+        CompletedSteps = 0,
+        TotalSteps = totalSteps,
+        ErrorCode = errorCode,
+        Message = message,
+        Retryable = false,
+        MayHaveApplied = false,
+        ForegroundImpact = "not_attempted",
+        StepResults =
+        [
+            new ActionResult
+            {
+                Success = false,
+                Action = "batch",
+                Delivery = "error",
+                ErrorCode = errorCode,
+                Retryable = false,
+                MayHaveApplied = false,
+                ForegroundImpact = "not_attempted",
+                Message = message
+            }
+        ]
+    };
 
     private static string FormatSnapshotTextBlock(SnapshotResult snap)
     {

@@ -8,8 +8,19 @@ namespace WinPilot.Core.Automation;
 public sealed partial class PilotSession
 {
     private const long ReferenceLifetimeMs = 120_000;
-    private sealed record DiskCache(SnapshotResult Snapshot, WindowIdentity? Identity,
-        Dictionary<string, int[]> RuntimeIds, long CapturedAtMs);
+    private sealed record DiskCache(
+        SnapshotResult Snapshot,
+        WindowIdentity? Identity,
+        Dictionary<string, int[]> RuntimeIds,
+        long CapturedAtMs,
+        int? SourceMonitorIndex = null,
+        RectBox? SourceBaseBoundsAtCapture = null,
+        int? CropOffsetFromBaseX = null,
+        int? CropOffsetFromBaseY = null,
+        double? ExactScaleToScreenX = null,
+        double? ExactScaleToScreenY = null,
+        bool? HasDesktopSourceMetadata = null,
+        bool? DesktopMonitorSpecified = null);
 
     public void SaveCliCache(string? path = null)
     {
@@ -25,7 +36,21 @@ public sealed partial class PilotSession
                 try { ids[key] = element.GetRuntimeId(); }
                 catch { /* This ref cannot be replayed from disk. */ }
             }
-            var cache = new DiskCache(entry.Snapshot, entry.Identity, ids, entry.CapturedAtMs);
+            bool isDesktop = entry.Binding == null;
+            bool hasValidDesktopMeta = isDesktop && !entry.DesktopSourceMetadataMissing;
+            var cache = new DiskCache(
+                entry.Snapshot,
+                entry.Identity,
+                ids,
+                entry.CapturedAtMs,
+                SourceMonitorIndex: hasValidDesktopMeta ? entry.SourceMonitorIndex : null,
+                SourceBaseBoundsAtCapture: isDesktop && !hasValidDesktopMeta ? (RectBox?)null : entry.SourceBaseBoundsAtCapture,
+                CropOffsetFromBaseX: isDesktop && !hasValidDesktopMeta ? (int?)null : entry.CropOffsetFromBaseX,
+                CropOffsetFromBaseY: isDesktop && !hasValidDesktopMeta ? (int?)null : entry.CropOffsetFromBaseY,
+                ExactScaleToScreenX: entry.ExactScaleToScreenX,
+                ExactScaleToScreenY: entry.ExactScaleToScreenY,
+                HasDesktopSourceMetadata: isDesktop ? hasValidDesktopMeta : (bool?)null,
+                DesktopMonitorSpecified: hasValidDesktopMeta ? entry.SourceMonitorIndex.HasValue : (bool?)null);
             File.WriteAllText(temp, JsonSerializer.Serialize(cache, CacheJsonOpts));
             File.Move(temp, path, overwrite: true);
         }
@@ -56,12 +81,72 @@ public sealed partial class PilotSession
                 binding = win.ToBinding();
             }
 
+            RectBox baseBounds;
+            int cropOffX;
+            int cropOffY;
+            int? sourceMonitorIndex = null;
+            bool desktopMetaMissing = false;
+
+            if (binding != null)
+            {
+                baseBounds = disk.SourceBaseBoundsAtCapture is RectBox winBase && winBase.Width > 0 && winBase.Height > 0
+                    ? winBase
+                    : (snap.TargetWindowBoundsAtCapture ?? snap.CaptureBoundsScreen);
+                cropOffX = disk.CropOffsetFromBaseX ?? (snap.IsCropped && snap.TargetWindowBoundsAtCapture is RectBox wbX
+                    ? snap.CaptureBoundsScreen.X - wbX.X : 0);
+                cropOffY = disk.CropOffsetFromBaseY ?? (snap.IsCropped && snap.TargetWindowBoundsAtCapture is RectBox wbY
+                    ? snap.CaptureBoundsScreen.Y - wbY.Y : 0);
+            }
+            else
+            {
+                bool desktopMetaValid =
+                    disk.HasDesktopSourceMetadata == true &&
+                    disk.DesktopMonitorSpecified.HasValue &&
+                    (!disk.DesktopMonitorSpecified.Value || disk.SourceMonitorIndex.HasValue) &&
+                    disk.SourceBaseBoundsAtCapture is RectBox deskBase &&
+                    deskBase.Width > 0 && deskBase.Height > 0 &&
+                    disk.CropOffsetFromBaseX is >= 0 &&
+                    disk.CropOffsetFromBaseY is >= 0 &&
+                    (!snap.IsCropped ||
+                        ((long)disk.CropOffsetFromBaseX.Value + snap.CaptureBoundsScreen.Width <= deskBase.Width &&
+                         (long)disk.CropOffsetFromBaseY.Value + snap.CaptureBoundsScreen.Height <= deskBase.Height));
+
+                if (desktopMetaValid)
+                {
+                    baseBounds = disk.SourceBaseBoundsAtCapture!.Value;
+                    cropOffX = disk.CropOffsetFromBaseX!.Value;
+                    cropOffY = disk.CropOffsetFromBaseY!.Value;
+                    sourceMonitorIndex = disk.SourceMonitorIndex;
+                }
+                else
+                {
+                    desktopMetaMissing = true;
+                    baseBounds = snap.CaptureBoundsScreen;
+                    cropOffX = 0;
+                    cropOffY = 0;
+                }
+            }
+
+            double exactScaleX = disk.ExactScaleToScreenX is > 0
+                ? disk.ExactScaleToScreenX.Value
+                : (snap.ScaleToScreenX > 0 ? snap.ScaleToScreenX : 1.0);
+            double exactScaleY = disk.ExactScaleToScreenY is > 0
+                ? disk.ExactScaleToScreenY.Value
+                : (snap.ScaleToScreenY > 0 ? snap.ScaleToScreenY : 1.0);
+
             CacheSnapshot(new SnapshotCacheEntry
             {
                 Snapshot = snap, Identity = disk.Identity, Binding = binding,
                 CapturedAtMs = disk.CapturedAtMs, CachedRuntimeIds = disk.RuntimeIds,
                 ElementsByRef = snap.Elements.ToDictionary(e => e.RefId, StringComparer.OrdinalIgnoreCase),
-                LiveUiaByRef = new(StringComparer.OrdinalIgnoreCase)
+                LiveUiaByRef = new(StringComparer.OrdinalIgnoreCase),
+                SourceBaseBoundsAtCapture = baseBounds,
+                CropOffsetFromBaseX = cropOffX,
+                CropOffsetFromBaseY = cropOffY,
+                SourceMonitorIndex = sourceMonitorIndex,
+                DesktopSourceMetadataMissing = desktopMetaMissing,
+                ExactScaleToScreenX = exactScaleX,
+                ExactScaleToScreenY = exactScaleY
             });
             _activeTargetBinding = binding;
         }

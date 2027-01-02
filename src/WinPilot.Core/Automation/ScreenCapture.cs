@@ -164,28 +164,77 @@ public sealed class ScreenCapture : ICaptureBackend, IDisposable
             Method = src.Method,
             RawBgra = cropped,
             RawWidth = w,
-            RawHeight = h
+            RawHeight = h,
+            FrameSequence = src.FrameSequence,
+            CapturedQpcTicks = src.CapturedQpcTicks
         };
     }
 
     /// <summary>
     /// Computes normalized mean absolute difference [0..1] between two captured frames for stability waiting.
+    /// Uses exact full-frame comparison on small/medium frames and row-staggered sampling on large frames
+    /// so periodic vertical/horizontal shifts never fall into a fixed-stride phase blindspot (V02).
     /// </summary>
     public static double ComputeFrameDiff(CaptureFrame a, CaptureFrame b)
     {
         if (a.RawWidth != b.RawWidth || a.RawHeight != b.RawHeight) return 1.0;
+        int width = a.RawWidth;
+        int height = a.RawHeight;
+        if (width <= 0 || height <= 0) return 1.0;
+
         var ba = a.RawBgra;
         var bb = b.RawBgra;
         if (ba.Length != bb.Length || ba.Length == 0) return 1.0;
 
-        int stride = 64; // sample every 16th pixel
+        long expectedBytes = (long)width * height * 4;
+        if (ba.Length < expectedBytes)
+        {
+            long fallbackDiff = 0;
+            long fallbackSamples = 0;
+            for (int i = 0; i + 2 < ba.Length; i += 4)
+            {
+                fallbackDiff += Math.Abs(ba[i] - bb[i]) + Math.Abs(ba[i + 1] - bb[i + 1]) + Math.Abs(ba[i + 2] - bb[i + 2]);
+                fallbackSamples += 3;
+            }
+            return fallbackSamples == 0 ? 0.0 : fallbackDiff / (fallbackSamples * 255.0);
+        }
+
+        long totalPixels = (long)width * height;
+        int stepX = totalPixels <= 65_536 ? 1 : (totalPixels <= 2_500_000 ? 8 : 16);
+        int rowStrideBytes = width * 4;
+        int stepBytes = stepX * 4;
+
+        ReadOnlySpan<byte> sa = ba;
+        ReadOnlySpan<byte> sb = bb;
         long totalDiff = 0;
         long samples = 0;
-        for (int i = 0; i + 2 < ba.Length; i += stride)
+
+        if (stepX == 1)
         {
-            totalDiff += Math.Abs(ba[i] - bb[i]) + Math.Abs(ba[i + 1] - bb[i + 1]) + Math.Abs(ba[i + 2] - bb[i + 2]);
-            samples += 3;
+            int len = (int)expectedBytes;
+            for (int i = 0; i < len; i += 4)
+            {
+                totalDiff += Math.Abs(sa[i] - sb[i]) + Math.Abs(sa[i + 1] - sb[i + 1]) + Math.Abs(sa[i + 2] - sb[i + 2]);
+            }
+            samples = totalPixels * 3;
         }
+        else
+        {
+            // Stagger start column per row with a multiplier coprime to stepX (gcd(5, 8) = 1, gcd(5, 16) = 1)
+            // so every column and every row is sampled uniformly with zero phase blindspots.
+            for (int y = 0; y < height; y++)
+            {
+                int rowStart = y * rowStrideBytes;
+                int rowEnd = rowStart + rowStrideBytes;
+                int startX = (int)(((uint)y * 5u) % (uint)stepX);
+                for (int i = rowStart + startX * 4; i < rowEnd; i += stepBytes)
+                {
+                    totalDiff += Math.Abs(sa[i] - sb[i]) + Math.Abs(sa[i + 1] - sb[i + 1]) + Math.Abs(sa[i + 2] - sb[i + 2]);
+                    samples += 3;
+                }
+            }
+        }
+
         return samples == 0 ? 0.0 : totalDiff / (samples * 255.0);
     }
 

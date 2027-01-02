@@ -1,6 +1,6 @@
 # 保护前台的后台操作 · Window-bound background sessions
 
-**v0.4.0-rc.3 · Windows x64 · MCP stdio**
+**v0.4.0 · Windows x64 · MCP stdio**
 
 前台继续写文档，两个 Agent 分别在已打开的窗口中填表、按按钮、读结果。每个受保护的 MCP 进程只绑定一个顶层窗口。它使用控件提供的 UI Automation 接口，不移动系统指针，不合成键盘输入，不写剪贴板，也不申请前台焦点。虚拟光标只负责显示。应用自身仍可能打开对话框或切到前台。
 

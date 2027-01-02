@@ -132,15 +132,36 @@ internal static class Program
                 case "click":
                 {
                     session.LoadCliCache();
+                    ExpectSpec? expect = null;
+                    if (opts.TryGetValue("expect", out var rawClickExpect))
+                    {
+                        if (!McpServer.TryParseStandaloneExpectJson(rawClickExpect, out expect, out var expErr))
+                        {
+                            PrintJson(new ActionResult
+                            {
+                                Success = false,
+                                Action = "click",
+                                Delivery = "error",
+                                ErrorCode = "invalid_argument",
+                                Retryable = false,
+                                MayHaveApplied = false,
+                                ForegroundImpact = "not_attempted",
+                                Message = expErr ?? "Invalid expect argument."
+                            });
+                            return 1;
+                        }
+                    }
                     var res = session.Click(
                         refId: Opt(opts, "ref"),
                         x: IntOpt(opts, "x"),
                         y: IntOpt(opts, "y"),
-                        coordSpace: Opt(opts, "coord-space") ?? "snapshot",
+                        coordSpace: Opt(opts, "coord-space"),
                         button: Opt(opts, "button") ?? "left",
                         window: Opt(opts, "window"),
                         mode: Opt(opts, "mode"),
-                        snapshotId: Opt(opts, "snapshot-id"));
+                        snapshotId: Opt(opts, "snapshot-id"),
+                        verify: Opt(opts, "verify"),
+                        expect: expect);
                     PrintJson(res);
                     return res.Success ? 0 : 1;
                 }
@@ -148,17 +169,38 @@ internal static class Program
                 case "type":
                 {
                     session.LoadCliCache();
+                    ExpectSpec? expect = null;
+                    if (opts.TryGetValue("expect", out var rawTypeExpect))
+                    {
+                        if (!McpServer.TryParseStandaloneExpectJson(rawTypeExpect, out expect, out var expErr))
+                        {
+                            PrintJson(new ActionResult
+                            {
+                                Success = false,
+                                Action = "type",
+                                Delivery = "error",
+                                ErrorCode = "invalid_argument",
+                                Retryable = false,
+                                MayHaveApplied = false,
+                                ForegroundImpact = "not_attempted",
+                                Message = expErr ?? "Invalid expect argument."
+                            });
+                            return 1;
+                        }
+                    }
                     var res = session.TypeText(
                         text: Opt(opts, "text") ?? "",
                         refId: Opt(opts, "ref"),
                         x: IntOpt(opts, "x"),
                         y: IntOpt(opts, "y"),
-                        coordSpace: Opt(opts, "coord-space") ?? "snapshot",
+                        coordSpace: Opt(opts, "coord-space"),
                         clearFirst: opts.ContainsKey("clear"),
                         pressEnter: opts.ContainsKey("enter"),
                         window: Opt(opts, "window"),
                         mode: Opt(opts, "mode"),
                         snapshotId: Opt(opts, "snapshot-id"),
+                        verify: Opt(opts, "verify"),
+                        expect: expect,
                         textMode: Opt(opts, "text-mode"),
                         newlinePolicy: Opt(opts, "newline-policy"),
                         allowSubmit: opts.ContainsKey("allow-submit"));
@@ -188,7 +230,7 @@ internal static class Program
                         refId: Opt(opts, "ref"),
                         x: IntOpt(opts, "x"),
                         y: IntOpt(opts, "y"),
-                        coordSpace: Opt(opts, "coord-space") ?? "snapshot",
+                        coordSpace: Opt(opts, "coord-space"),
                         window: Opt(opts, "window"),
                         mode: Opt(opts, "mode"));
                     PrintJson(res);
@@ -198,12 +240,31 @@ internal static class Program
                 case "drag":
                 {
                     session.LoadCliCache();
+                    int? fromX = IntOpt(opts, "from-x");
+                    int? fromY = IntOpt(opts, "from-y");
+                    int? toX = IntOpt(opts, "to-x");
+                    int? toY = IntOpt(opts, "to-y");
+                    if (!fromX.HasValue || !fromY.HasValue || !toX.HasValue || !toY.HasValue)
+                    {
+                        PrintJson(new ActionResult
+                        {
+                            Success = false,
+                            Action = "drag",
+                            Delivery = "error",
+                            ErrorCode = "invalid_argument",
+                            Retryable = false,
+                            MayHaveApplied = false,
+                            ForegroundImpact = "not_attempted",
+                            Message = "drag requires explicit --from-x, --from-y, --to-x, and --to-y integer arguments."
+                        });
+                        return 1;
+                    }
                     var res = session.Drag(
-                        fromX: IntOpt(opts, "from-x") ?? 0,
-                        fromY: IntOpt(opts, "from-y") ?? 0,
-                        toX: IntOpt(opts, "to-x") ?? 0,
-                        toY: IntOpt(opts, "to-y") ?? 0,
-                        coordSpace: Opt(opts, "coord-space") ?? "snapshot",
+                        fromX: fromX.Value,
+                        fromY: fromY.Value,
+                        toX: toX.Value,
+                        toY: toY.Value,
+                        coordSpace: Opt(opts, "coord-space"),
                         window: Opt(opts, "window"),
                         mode: Opt(opts, "mode"));
                     PrintJson(res);
@@ -226,11 +287,32 @@ internal static class Program
                 {
                     session.LoadCliCache();
                     string? rawJson = Opt(opts, "json");
-                    if (string.IsNullOrWhiteSpace(rawJson) && opts.TryGetValue("file", out var fPath) && File.Exists(fPath))
+                    bool hasJsonOpt = opts.ContainsKey("json");
+                    bool hasFileOpt = opts.TryGetValue("file", out var fPath);
+                    if (!hasJsonOpt && hasFileOpt)
+                    {
+                        if (string.IsNullOrWhiteSpace(fPath) || !File.Exists(fPath))
+                        {
+                            PrintJson(McpServer.BatchValidationError("invalid_argument", $"Batch steps file '{fPath}' was not found.", 0));
+                            return 1;
+                        }
                         rawJson = await File.ReadAllTextAsync(fPath);
-                    var steps = string.IsNullOrWhiteSpace(rawJson)
-                        ? new List<BatchStep>()
-                        : JsonSerializer.Deserialize<List<BatchStep>>(rawJson, PrettyJson) ?? new();
+                    }
+                    List<BatchStep> steps;
+                    if (!hasJsonOpt && !hasFileOpt)
+                    {
+                        steps = new List<BatchStep>();
+                    }
+                    else if (string.IsNullOrWhiteSpace(rawJson))
+                    {
+                        PrintJson(McpServer.BatchValidationError("invalid_argument", "Batch steps JSON cannot be empty.", 0));
+                        return 1;
+                    }
+                    else if (!McpServer.TryParseBatchStepsJson(rawJson, validateSemantics: true, out steps, out var parseErr, out int totalSteps))
+                    {
+                        PrintJson(McpServer.BatchValidationError("invalid_argument", parseErr ?? "Invalid batch steps JSON.", totalSteps));
+                        return 1;
+                    }
 
                     var finalOpts = new SnapshotOptions
                     {

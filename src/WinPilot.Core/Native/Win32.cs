@@ -367,7 +367,7 @@ public static class Win32
     public const uint CWP_SKIPDISABLED = 0x0002;
     public const uint CWP_SKIPTRANSPARENT = 0x0004;
 
-    [DllImport("user32.dll", SetLastError = true)]
+    [DllImport("user32.dll", EntryPoint = "PostMessageW", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
     public const uint SMTO_ABORTIFHUNG = 0x0002;

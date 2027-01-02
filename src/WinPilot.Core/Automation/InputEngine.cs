@@ -1101,16 +1101,64 @@ public sealed class InputEngine : IInputBackend
         Action<int> sleep)
     {
         int limit = Math.Max(1, chunkChars);
-        var batch = new List<Win32.INPUT>(limit * 2 + 8);
-        int charsInChunk = 0;
+        var batch = new List<Win32.INPUT>(Math.Min(Math.Max(limit, 2), 1024) * 2 + 8);
+        int unitsInChunk = 0;
+
+        InputSendOutcome FlushBatch(bool sleepAfter)
+        {
+            if (getAbortCode() is string abort)
+                return new InputSendOutcome(false, abort, null, $"Unicode typing aborted before chunk ({abort}).");
+
+            var res = sendChunk(batch.ToArray());
+            if (!res.ok) return res;
+            batch.Clear();
+            unitsInChunk = 0;
+            if (sleepAfter) sleep(8);
+            return new InputSendOutcome(true);
+        }
+
+        static void AddUnicodeChar(List<Win32.INPUT> dst, char ch, IntPtr tag)
+        {
+            dst.Add(new Win32.INPUT
+            {
+                type = Win32.INPUT_KEYBOARD,
+                u = new Win32.InputUnion
+                {
+                    ki = new Win32.KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = Win32.KEYEVENTF_UNICODE, dwExtraInfo = tag }
+                }
+            });
+            dst.Add(new Win32.INPUT
+            {
+                type = Win32.INPUT_KEYBOARD,
+                u = new Win32.InputUnion
+                {
+                    ki = new Win32.KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP, dwExtraInfo = tag }
+                }
+            });
+        }
 
         for (int idx = 0; idx < text.Length; idx++)
         {
             char c = text[idx];
-            if (c == '\r') continue;
+            bool isCr = c == '\r';
+            bool isLf = c == '\n';
+            bool isSurrogatePair = !isCr && !isLf &&
+                char.IsHighSurrogate(c) && idx + 1 < text.Length && char.IsLowSurrogate(text[idx + 1]);
+            int unitUnits = isSurrogatePair ? 2 : 1;
 
-            if (c == '\n')
+            // Never split a UTF-16 surrogate pair across chunk boundaries (T01).
+            // When unitsInChunk == 0 (e.g. limit == 1 with a 2-unit surrogate pair), keep the pair intact to avoid infinite loops.
+            if (unitsInChunk > 0 && unitsInChunk + unitUnits > limit)
             {
+                var preFlush = FlushBatch(sleepAfter: true);
+                if (!preFlush.ok) return preFlush;
+            }
+
+            if (isCr || isLf)
+            {
+                if (isCr && idx + 1 < text.Length && text[idx + 1] == '\n')
+                    idx++; // CRLF -> single logical newline; standalone CR and LF each emit one logical newline (T03/T04)
+
                 if (useShiftEnterForNewlines)
                 {
                     batch.Add(MakeKeyInputStatic(0x10, false, inputTag)); // Shift down
@@ -1124,46 +1172,28 @@ public sealed class InputEngine : IInputBackend
                     batch.Add(MakeKeyInputStatic(0x0D, true, inputTag));
                 }
             }
+            else if (isSurrogatePair)
+            {
+                char low = text[++idx];
+                AddUnicodeChar(batch, c, inputTag);
+                AddUnicodeChar(batch, low, inputTag);
+            }
             else
             {
-                batch.Add(new Win32.INPUT
-                {
-                    type = Win32.INPUT_KEYBOARD,
-                    u = new Win32.InputUnion
-                    {
-                        ki = new Win32.KEYBDINPUT { wVk = 0, wScan = c, dwFlags = Win32.KEYEVENTF_UNICODE, dwExtraInfo = inputTag }
-                    }
-                });
-                batch.Add(new Win32.INPUT
-                {
-                    type = Win32.INPUT_KEYBOARD,
-                    u = new Win32.InputUnion
-                    {
-                        ki = new Win32.KEYBDINPUT { wVk = 0, wScan = c, dwFlags = Win32.KEYEVENTF_UNICODE | Win32.KEYEVENTF_KEYUP, dwExtraInfo = inputTag }
-                    }
-                });
+                AddUnicodeChar(batch, c, inputTag);
             }
 
-            charsInChunk++;
-            if (charsInChunk >= limit)
+            unitsInChunk += unitUnits;
+            if (unitsInChunk >= limit)
             {
-                if (getAbortCode() is string chunkAbort)
-                    return new InputSendOutcome(false, chunkAbort, null, $"Unicode typing aborted before chunk ({chunkAbort}).");
-
-                var res = sendChunk(batch.ToArray());
-                if (!res.ok) return res;
-                batch.Clear();
-                charsInChunk = 0;
-                sleep(8);
+                var flush = FlushBatch(sleepAfter: idx + 1 < text.Length);
+                if (!flush.ok) return flush;
             }
         }
 
         if (batch.Count > 0)
         {
-            if (getAbortCode() is string finalAbort)
-                return new InputSendOutcome(false, finalAbort, null, $"Unicode typing aborted before final chunk ({finalAbort}).");
-
-            return sendChunk(batch.ToArray());
+            return FlushBatch(sleepAfter: false);
         }
 
         return new InputSendOutcome(true);
@@ -1322,20 +1352,41 @@ public sealed class InputEngine : IInputBackend
     {
         error = null;
         if (childHwnd == IntPtr.Zero) return false;
-        int offset = 0;
-        foreach (char c in text)
+        int unitsSinceCheck = 0;
+        for (int i = 0; i < text.Length; i++)
         {
-            if ((offset++ & 31) == 0 && (error = writer.Check()) != null) return false;
-            if (c == '\r') continue;
-            if (c == '\n')
+            char c = text[i];
+            bool isCr = c == '\r';
+            bool isLf = c == '\n';
+            bool isSurrogatePair = !isCr && !isLf &&
+                char.IsHighSurrogate(c) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]);
+            int unitUnits = isSurrogatePair ? 2 : 1;
+
+            // Check writer authority before starting a new chunk, never between a high and low surrogate (T01).
+            if ((unitsSinceCheck == 0 || unitsSinceCheck + unitUnits > 32) && (error = writer.Check()) != null)
+                return false;
+            if (unitsSinceCheck + unitUnits > 32)
+                unitsSinceCheck = 0;
+
+            if (isCr || isLf)
             {
+                if (isCr && i + 1 < text.Length && text[i + 1] == '\n') i++;
                 if (!Win32.PostMessage(childHwnd, Win32.WM_KEYDOWN, new IntPtr(0x0D), IntPtr.Zero)) return false;
                 if (!Win32.PostMessage(childHwnd, Win32.WM_KEYUP, new IntPtr(0x0D), IntPtr.Zero)) return false;
+            }
+            else if (isSurrogatePair)
+            {
+                char low = text[++i];
+                if (!Win32.PostMessage(childHwnd, Win32.WM_CHAR, new IntPtr(c), IntPtr.Zero)) return false;
+                if (!Win32.PostMessage(childHwnd, Win32.WM_CHAR, new IntPtr(low), IntPtr.Zero)) return false;
             }
             else
             {
                 if (!Win32.PostMessage(childHwnd, Win32.WM_CHAR, new IntPtr(c), IntPtr.Zero)) return false;
             }
+
+            unitsSinceCheck += unitUnits;
+            if (unitsSinceCheck >= 32) unitsSinceCheck = 0;
         }
         if (pressEnter)
         {

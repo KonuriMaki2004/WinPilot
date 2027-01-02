@@ -1,4 +1,6 @@
 using System.IO;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Windows.Automation;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -6,6 +8,7 @@ using WinPilot.Core.Automation;
 using WinPilot.Core.Broker;
 using WinPilot.Core.Ipc;
 using WinPilot.Core.Models;
+using WinPilot.Mcp;
 
 namespace WinPilot.Tests;
 
@@ -175,6 +178,7 @@ internal static class OfflineRoutingTests
     private sealed class FakeInputBackend : IInputBackend
     {
         public readonly List<string> Calls = new();
+        public readonly List<(IntPtr Hwnd, int FromX, int FromY, int ToX, int ToY)> DragCalls = new();
         public Action<IntPtr, string>? OnAction;
 
         public ActionResult Click(IntPtr targetHwnd, int screenX, int screenY, string button = "left", AutomationElement? uiaElement = null, RectBox? highlightRect = null, string mode = "auto", bool backgroundOnlyLock = false, string? label = null, ForegroundExecutionContext? fgCtx = null)
@@ -207,6 +211,8 @@ internal static class OfflineRoutingTests
         public ActionResult Drag(IntPtr targetHwnd, int fromX, int fromY, int toX, int toY, string mode = "auto", bool backgroundOnlyLock = false, ForegroundExecutionContext? fgCtx = null)
         {
             Calls.Add($"drag:{WindowManager.FormatHwnd(targetHwnd)}");
+            DragCalls.Add((targetHwnd, fromX, fromY, toX, toY));
+            OnAction?.Invoke(targetHwnd, "drag");
             return new ActionResult { Success = true, Action = "drag", Delivery = "mock", TargetHwndHex = WindowManager.FormatHwnd(targetHwnd) };
         }
     }
@@ -233,6 +239,7 @@ internal static class OfflineRoutingTests
         }
         public long LastKnownLeaseEpoch => 1;
         public long LastKnownUserInputEpoch => 1;
+        public int LeaseAcquireCount { get; private set; }
         private DesktopLeaseSummary? _activeLease;
         private string? _leaseInstanceId;
         public Func<HudStatusResponse?> GuardProvider { get; set; } = () => new HudStatusResponse
@@ -260,6 +267,7 @@ internal static class OfflineRoutingTests
         public HudStatusResponse? Send(HudCommand cmd, int timeoutMs = 300) => AttachLease(GuardProvider());
         public BrokerResponse? AcquireDesktopLease(IntPtr targetHwnd, int targetPid, string? targetProcess, int ttlMs = 3000)
         {
+            LeaseAcquireCount++;
             var st = GuardProvider();
             if (st == null || !st.Ok) return null;
             if (st.Stopped || st.UserStopped) return new BrokerResponse { Ok = false, BrokerInstanceId = st.InstanceId, ErrorCode = "stopped_by_user" };
@@ -798,5 +806,386 @@ internal static class OfflineRoutingTests
             var partial = InputEngine.EvaluateSendInputResult(1, 4, false);
             assert(!partial.ok && partial.errorCode == "input_partial", "Partial delivery -> input_partial");
         });
+
+        await runAsync("M04: Ordinary MCP & API batch pre-validates all steps (including later invalid/missing-kind expect) with zero side effects", async () =>
+        {
+            var (session, wins, _, _, input, hud) = CreateHarness();
+            var mcp = new McpServer(session);
+            var snapA = await session.SnapshotAsync(new SnapshotOptions { Window = "AppA", IncludeScreenshot = false, IncludeOcr = "never" });
+            assert(snapA.Success, "Snapshot A must succeed");
+
+            string[] badExpectPayloads =
+            [
+                // Later step missing kind after earlier type+pressEnter
+                $$$"""{"snapshotId":"{{{snapA.SnapshotId}}}","snapshotAfter":false,"focusPolicy":{"scope":"batch"},"steps":[{"action":"type","text":"draft","pressEnter":true,"delayAfterMs":0},{"action":"click","refId":"e1","expect":{"text":"Saved"},"delayAfterMs":0}]}""",
+                // Later step empty expect {}
+                $$$"""{"snapshotId":"{{{snapA.SnapshotId}}}","snapshotAfter":false,"focusPolicy":{"scope":"batch"},"steps":[{"action":"type","text":"draft","pressEnter":true,"delayAfterMs":0},{"action":"click","refId":"e1","expect":{},"delayAfterMs":0}]}""",
+                // Later step unsupported expect kind
+                $$$"""{"snapshotId":"{{{snapA.SnapshotId}}}","snapshotAfter":false,"focusPolicy":{"scope":"batch"},"steps":[{"action":"type","text":"draft","pressEnter":true,"delayAfterMs":0},{"action":"click","refId":"e1","expect":{"kind":"bogus_kind","text":"Saved"},"delayAfterMs":0}]}""",
+                // Later step wrong-type timeoutMs
+                $$$"""{"snapshotId":"{{{snapA.SnapshotId}}}","snapshotAfter":false,"focusPolicy":{"scope":"batch"},"steps":[{"action":"type","text":"draft","pressEnter":true,"delayAfterMs":0},{"action":"click","refId":"e1","expect":{"kind":"window_title_contains","text":"Saved","timeoutMs":"120"},"delayAfterMs":0}]}""",
+                // Unsupported expect on hotkey step (must not silently drop expect and send Enter)
+                $$$"""{"snapshotId":"{{{snapA.SnapshotId}}}","snapshotAfter":false,"focusPolicy":{"scope":"batch"},"steps":[{"action":"hotkey","keys":"Enter","expect":{"kind":"window_title_contains","text":"Saved"},"delayAfterMs":0}]}"""
+            ];
+
+            foreach (string argsJson in badExpectPayloads)
+            {
+                input.Calls.Clear();
+                wins.Calls.Clear();
+                int leasesBefore = hud.LeaseAcquireCount;
+                var (isError, payload, rawText) = await CallMcpAsync(mcp, "winpilot_batch", argsJson);
+                assert(isError && !payload.GetProperty("success").GetBoolean() &&
+                    payload.GetProperty("errorCode").GetString() == "invalid_argument" &&
+                    payload.GetProperty("completedSteps").GetInt32() == 0,
+                    $"M04 MCP batch must fail invalid_argument with 0 completedSteps, got {rawText}");
+                assert(input.Calls.Count == 0 && wins.Calls.Count == 0 && hud.LeaseAcquireCount == leasesBefore,
+                    $"M04 MCP batch must have zero side effects before preflight failure, input={input.Calls.Count}, wins={wins.Calls.Count}, leases={hud.LeaseAcquireCount - leasesBefore}");
+            }
+
+            // Public API parity: later step with missing Kind blocks entire batch before step 0
+            input.Calls.Clear();
+            wins.Calls.Clear();
+            int apiLeasesBefore = hud.LeaseAcquireCount;
+            var apiBatch = await session.ExecuteBatchAsync(
+                [
+                    new BatchStep { Action = "type", Text = "draft", PressEnter = true, DelayAfterMs = 0 },
+                    new BatchStep { Action = "click", RefId = "e1", Expect = new ExpectSpec { Text = "Saved" }, DelayAfterMs = 0 }
+                ],
+                snapshotId: snapA.SnapshotId,
+                snapshotAfter: false,
+                focusPolicy: new FocusPolicy { Scope = "batch" });
+            assert(!apiBatch.Success && apiBatch.ErrorCode == "invalid_argument" && apiBatch.CompletedSteps == 0 &&
+                input.Calls.Count == 0 && wins.Calls.Count == 0 && hud.LeaseAcquireCount == apiLeasesBefore,
+                $"M04 API batch must fail invalid_argument with zero side effects, got {apiBatch.ErrorCode}/{apiBatch.CompletedSteps}");
+        });
+
+        await runAsync("M03: Single-step expect rejects wrong types (e.g. timeoutMs='120') without downgrading while preserving valid numeric timeouts & assertions", async () =>
+        {
+            var (session, wins, _, _, input, _) = CreateHarness();
+            var mcp = new McpServer(session);
+            var snapA = await session.SnapshotAsync(new SnapshotOptions { Window = "AppA", IncludeScreenshot = false, IncludeOcr = "never" });
+            assert(snapA.Success, "Snapshot A must succeed");
+
+            // Wrong-type timeoutMs="120" on click & type (with pressEnter=true) MUST reject with invalid_argument and zero dispatch
+            var (cErr, cPayload, cText) = await CallMcpAsync(mcp, "winpilot_click",
+                $$$"""{"refId":"e1","snapshotId":"{{{snapA.SnapshotId}}}","expect":{"kind":"window_title_contains","text":"Saved","timeoutMs":"120"}}""");
+            assert(cErr && !cPayload.GetProperty("success").GetBoolean() && cPayload.GetProperty("errorCode").GetString() == "invalid_argument" && input.Calls.Count == 0,
+                $"M03 click string timeoutMs must fail invalid_argument without dispatch, got {cText}");
+
+            var (tErr, tPayload, tText) = await CallMcpAsync(mcp, "winpilot_type",
+                $$$"""{"text":"hello","refId":"e1","pressEnter":true,"snapshotId":"{{{snapA.SnapshotId}}}","expect":{"kind":"window_title_contains","text":"Saved","timeoutMs":"120"}}""");
+            assert(tErr && !tPayload.GetProperty("success").GetBoolean() && tPayload.GetProperty("errorCode").GetString() == "invalid_argument" && input.Calls.Count == 0,
+                $"M03 type string timeoutMs must fail invalid_argument without sending Enter, got {tText}");
+
+            // Non-object expect, missing kind, non-positive timeoutMs -> invalid_argument, zero dispatch
+            foreach (string badClick in new[]
+            {
+                $$$"""{"refId":"e1","snapshotId":"{{{snapA.SnapshotId}}}","expect":"window_title_contains"}""",
+                $$$"""{"refId":"e1","snapshotId":"{{{snapA.SnapshotId}}}","expect":{"text":"Saved"}}""",
+                $$$"""{"refId":"e1","snapshotId":"{{{snapA.SnapshotId}}}","expect":{"kind":"window_title_contains","text":"Saved","timeoutMs":0}}"""
+            })
+            {
+                var (err, p, txt) = await CallMcpAsync(mcp, "winpilot_click", badClick);
+                assert(err && p.GetProperty("errorCode").GetString() == "invalid_argument" && input.Calls.Count == 0,
+                    $"M03 invalid expect must fail invalid_argument with zero dispatch, got {txt}");
+            }
+
+            // Public API rejects invalid ExpectSpec before dispatch
+            var apiBad = session.Click(refId: "e1", snapshotId: snapA.SnapshotId, expect: new ExpectSpec { Kind = "", Text = "Saved" });
+            assert(!apiBad.Success && apiBad.ErrorCode == "invalid_argument" && input.Calls.Count == 0,
+                $"M03 API missing kind must fail invalid_argument, got {apiBad.ErrorCode}");
+
+            // Valid numeric timeoutMs=120 and supported assertions remain fully functional
+            input.OnAction = (hwnd, _) =>
+            {
+                if (wins.Windows.TryGetValue(hwnd, out var w)) w.Title = "Project A - Saved";
+                wins.SetForeground(hwnd);
+            };
+            var (okTitleErr, okTitle, okTitleTxt) = await CallMcpAsync(mcp, "winpilot_click",
+                $$$"""{"refId":"e1","snapshotId":"{{{snapA.SnapshotId}}}","expect":{"kind":"window_title_contains","text":"Saved","timeoutMs":120}}""");
+            assert(!okTitleErr && okTitle.GetProperty("success").GetBoolean() &&
+                okTitle.GetProperty("verification").GetProperty("status").GetString() == "verified",
+                $"M03 valid numeric timeoutMs=120 window_title_contains must succeed, got {okTitleTxt}");
+
+            var (okFocusErr, okFocus, okFocusTxt) = await CallMcpAsync(mcp, "winpilot_click",
+                $$$"""{"refId":"e1","snapshotId":"{{{snapA.SnapshotId}}}","expect":{"kind":"focus_gained","timeoutMs":120}}""");
+            assert(!okFocusErr && okFocus.GetProperty("success").GetBoolean() &&
+                okFocus.GetProperty("verification").GetProperty("status").GetString() == "verified",
+                $"M03 valid focus_gained expect must succeed, got {okFocusTxt}");
+
+            var (okTextErr, okText, okTextTxt) = await CallMcpAsync(mcp, "winpilot_click",
+                $$$"""{"refId":"e1","snapshotId":"{{{snapA.SnapshotId}}}","expect":{"kind":"text_appears","text":"Save A","timeoutMs":120}}""");
+            assert(!okTextErr && okText.GetProperty("success").GetBoolean() &&
+                okText.GetProperty("verification").GetProperty("status").GetString() == "verified",
+                $"M03 valid text_appears expect must succeed, got {okTextTxt}");
+        });
+
+        await runAsync("M05: Empty steps with focusPolicy.scope='batch' makes zero focus and zero lease calls", async () =>
+        {
+            var (session, wins, _, _, input, hud) = CreateHarness();
+            var mcp = new McpServer(session);
+
+            // Public API: AppB is foreground, target is AppA
+            var apiEmpty = await session.ExecuteBatchAsync(
+                [],
+                window: "AppA",
+                snapshotAfter: false,
+                focusPolicy: new FocusPolicy { Scope = "batch", Restore = "if_safe", MaxLeaseMs = 2000 });
+            assert(apiEmpty.Success && apiEmpty.CompletedSteps == 0 && apiEmpty.TotalSteps == 0 &&
+                wins.Calls.Count == 0 && hud.LeaseAcquireCount == 0 && input.Calls.Count == 0 &&
+                wins.ForegroundHwnd == new IntPtr(0x2002),
+                $"M05 API empty batch must make 0 focus/lease calls, wins={wins.Calls.Count}, leases={hud.LeaseAcquireCount}");
+
+            // MCP winpilot_batch with snapshotAfter=false and snapshotAfter=true
+            var (err1, p1, txt1) = await CallMcpAsync(mcp, "winpilot_batch",
+                """{"steps":[],"window":"AppA","snapshotAfter":false,"focusPolicy":{"scope":"batch","restore":"if_safe"}}""");
+            assert(!err1 && p1.GetProperty("success").GetBoolean() && p1.GetProperty("completedSteps").GetInt32() == 0 &&
+                wins.Calls.Count == 0 && hud.LeaseAcquireCount == 0,
+                $"M05 MCP empty batch (snapshotAfter=false) must make 0 focus/lease calls, got {txt1}");
+
+            var (err2, p2, txt2) = await CallMcpAsync(mcp, "winpilot_batch",
+                """{"steps":[],"window":"AppA","snapshotAfter":true,"focusPolicy":{"scope":"batch"}}""");
+            assert(!err2 && p2.GetProperty("success").GetBoolean() && p2.GetProperty("completedSteps").GetInt32() == 0 &&
+                wins.Calls.Count == 0 && hud.LeaseAcquireCount == 0 && wins.ForegroundHwnd == new IntPtr(0x2002),
+                $"M05 MCP empty batch (snapshotAfter=true) must make 0 focus/lease calls, got {txt2}");
+        });
+
+        await runAsync("M01: Last step closing Window A propagates final snapshot window_not_found to MCP text and isError while preserving completedSteps and no-replay signal", async () =>
+        {
+            // 1. Public API check
+            {
+                var (session, wins, _, _, input, _) = CreateHarness();
+                var snapA = await session.SnapshotAsync(new SnapshotOptions { Window = "AppA", IncludeScreenshot = false, IncludeOcr = "never" });
+                input.OnAction = (hwnd, _) => wins.Windows.Remove(hwnd);
+
+                var batch = await session.ExecuteBatchAsync(
+                    [new BatchStep { Action = "click", RefId = "e1", DelayAfterMs = 0 }],
+                    snapshotId: snapA.SnapshotId,
+                    snapshotAfter: true,
+                    finalSnapshotOptions: new SnapshotOptions { IncludeScreenshot = false, IncludeOcr = "never" });
+
+                assert(!batch.Success && batch.ErrorCode == "window_not_found" &&
+                    batch.CompletedSteps == 1 && batch.TotalSteps == 1 &&
+                    batch.MayHaveApplied == true && batch.Retryable == false &&
+                    batch.StepResults.Count == 1 && batch.StepResults[0].Success &&
+                    batch.FinalSnapshot is { Success: false, ErrorCode: "window_not_found" },
+                    $"M01 API must fail window_not_found while preserving completedSteps=1 & no-replay, got ok={batch.Success}, code={batch.ErrorCode}, done={batch.CompletedSteps}, mayApply={batch.MayHaveApplied}");
+            }
+
+            // 2. Real MCP winpilot_batch check
+            {
+                var (session, wins, _, _, input, _) = CreateHarness();
+                var mcp = new McpServer(session);
+                var snapA = await session.SnapshotAsync(new SnapshotOptions { Window = "AppA", IncludeScreenshot = false, IncludeOcr = "never" });
+                input.OnAction = (hwnd, _) => wins.Windows.Remove(hwnd);
+
+                var (isError, payload, rawText) = await CallMcpAsync(mcp, "winpilot_batch",
+                    $$$"""{"snapshotId":"{{{snapA.SnapshotId}}}","snapshotAfter":true,"steps":[{"action":"click","refId":"e1","delayAfterMs":0}]}""");
+
+                assert(isError, $"M01 MCP isError must be true, got {rawText}");
+                assert(!payload.GetProperty("success").GetBoolean(), "M01 MCP success must be false");
+                assert(payload.GetProperty("errorCode").GetString() == "window_not_found", $"M01 MCP errorCode must be window_not_found, got {rawText}");
+                assert(payload.GetProperty("completedSteps").GetInt32() == 1 && payload.GetProperty("totalSteps").GetInt32() == 1,
+                    $"M01 MCP must preserve completedSteps=1/1, got {rawText}");
+                assert(payload.GetProperty("mayHaveApplied").GetBoolean() && !payload.GetProperty("retryable").GetBoolean(),
+                    $"M01 MCP must mark mayHaveApplied=true and retryable=false, got {rawText}");
+                assert(payload.GetProperty("steps")[0].GetProperty("success").GetBoolean(),
+                    $"M01 MCP must keep delivered step success=true, got {rawText}");
+                assert(!payload.GetProperty("finalSnapshot").GetProperty("success").GetBoolean() &&
+                    payload.GetProperty("finalSnapshot").GetProperty("errorCode").GetString() == "window_not_found",
+                    $"M01 MCP must expose finalSnapshot window_not_found error, got {rawText}");
+                string msg = payload.GetProperty("message").GetString() ?? "";
+                assert(msg.Contains("Do not replay", StringComparison.OrdinalIgnoreCase) && msg.Contains("snapshot", StringComparison.OrdinalIgnoreCase),
+                    $"M01 MCP message must distinguish delivered steps vs snapshot error and forbid replay, got '{msg}'");
+            }
+        });
+
+        await runAsync("M06 & R08: Ordinary drag rejects refs, missing coords, and alias conflicts; aligns fromX/fromY with batch x/y; preserves explicit 0; protected mode blocks drag", async () =>
+        {
+            var (session, wins, _, _, input, hud) = CreateHarness();
+            var mcp = new McpServer(session);
+
+            // 1. Single-step MCP winpilot_drag rejections (missing coords, refs, conflicting x/y)
+            string[] badDrags =
+            [
+                """{}""",
+                """{"fromX":10,"fromY":20,"toX":30}""",
+                """{"refId":"e1","toRefId":"e2"}""",
+                """{"fromX":0,"fromY":0,"toX":10,"toY":10,"refId":"e1"}""",
+                """{"fromX":0,"fromY":0,"x":5,"y":5,"toX":10,"toY":10}""",
+                """{"x":0,"y":0,"toX":10,"toY":10}"""
+            ];
+            foreach (string badJson in badDrags)
+            {
+                input.Calls.Clear();
+                input.DragCalls.Clear();
+                var (err, p, txt) = await CallMcpAsync(mcp, "winpilot_drag", badJson);
+                assert(err && p.GetProperty("errorCode").GetString() == "invalid_argument" && input.DragCalls.Count == 0,
+                    $"M06/R08 winpilot_drag must reject {badJson}, got {txt}");
+            }
+
+            // 2. Single-step MCP winpilot_drag preserves legal explicit 0 in screen space
+            input.DragCalls.Clear();
+            var (okDragErr, okDrag, okDragTxt) = await CallMcpAsync(mcp, "winpilot_drag",
+                """{"fromX":0,"fromY":0,"toX":100,"toY":0,"coordSpace":"screen"}""");
+            assert(!okDragErr && okDrag.GetProperty("success").GetBoolean() &&
+                input.DragCalls.Count == 1 && input.DragCalls[0] is { FromX: 0, FromY: 0, ToX: 100, ToY: 0 },
+                $"M06/R08 winpilot_drag explicit 0 must succeed with (0,0)->(100,0), got {okDragTxt}");
+
+            // 3. Batch MCP drag rejections (later step invalid blocks earlier step 0 with zero side effects!)
+            string[] badBatchDrags =
+            [
+                """{"snapshotAfter":false,"steps":[{"action":"hotkey","keys":"Enter","delayAfterMs":0},{"action":"drag","refId":"e1","toRefId":"e2"}]}""",
+                """{"snapshotAfter":false,"steps":[{"action":"hotkey","keys":"Enter","delayAfterMs":0},{"action":"drag","x":10,"y":20}]}""",
+                """{"snapshotAfter":false,"steps":[{"action":"hotkey","keys":"Enter","delayAfterMs":0},{"action":"drag","fromX":10,"fromY":20,"x":30,"y":40,"toX":50,"toY":60}]}""",
+                """{"snapshotAfter":false,"steps":[{"action":"hotkey","keys":"Enter","delayAfterMs":0},{"action":"drag","fromX":10,"y":20,"toX":50,"toY":60}]}"""
+            ];
+            foreach (string badBatchJson in badBatchDrags)
+            {
+                input.Calls.Clear();
+                input.DragCalls.Clear();
+                wins.Calls.Clear();
+                int leasesBefore = hud.LeaseAcquireCount;
+                var (err, p, txt) = await CallMcpAsync(mcp, "winpilot_batch", badBatchJson);
+                assert(err && p.GetProperty("errorCode").GetString() == "invalid_argument" &&
+                    p.GetProperty("completedSteps").GetInt32() == 0 &&
+                    input.Calls.Count == 0 && input.DragCalls.Count == 0 && hud.LeaseAcquireCount == leasesBefore,
+                    $"M06/R08 batch drag must reject entire batch with zero side effects, got {txt}");
+            }
+
+            // 4. Batch MCP drag accepts aligned fromX/fromY/toX/toY AND batch x/y/toX/toY with explicit 0
+            input.DragCalls.Clear();
+            var (bFromErr, bFrom, bFromTxt) = await CallMcpAsync(mcp, "winpilot_batch",
+                """{"snapshotAfter":false,"steps":[{"action":"drag","fromX":0,"fromY":0,"toX":80,"toY":0,"coordSpace":"screen","delayAfterMs":0}]}""");
+            assert(!bFromErr && bFrom.GetProperty("success").GetBoolean() &&
+                input.DragCalls.Count == 1 && input.DragCalls[0] is { FromX: 0, FromY: 0, ToX: 80, ToY: 0 },
+                $"M06/R08 batch drag fromX/fromY with explicit 0 must succeed, got {bFromTxt}");
+
+            input.DragCalls.Clear();
+            var (bXyErr, bXy, bXyTxt) = await CallMcpAsync(mcp, "winpilot_batch",
+                """{"snapshotAfter":false,"steps":[{"action":"drag","x":0,"y":0,"toX":0,"toY":60,"coordSpace":"screen","delayAfterMs":0}]}""");
+            assert(!bXyErr && bXy.GetProperty("success").GetBoolean() &&
+                input.DragCalls.Count == 1 && input.DragCalls[0] is { FromX: 0, FromY: 0, ToX: 0, ToY: 60 },
+                $"M06/R08 batch drag x/y with explicit 0 must succeed, got {bXyTxt}");
+
+            // 5. Public API batch drag parity (valid aligned + rejected conflict/ref)
+            input.DragCalls.Clear();
+            var apiDragOk = await session.ExecuteBatchAsync(
+                [new BatchStep { Action = "drag", FromX = 0, FromY = 0, ToX = 40, ToY = 0, CoordSpace = "screen", DelayAfterMs = 0 }],
+                snapshotAfter: false);
+            assert(apiDragOk.Success && input.DragCalls.Count == 1 && input.DragCalls[0] is { FromX: 0, FromY: 0, ToX: 40, ToY: 0 },
+                $"M06/R08 API batch drag must succeed with explicit 0, got {apiDragOk.ErrorCode}");
+
+            input.DragCalls.Clear();
+            var apiDragConflict = await session.ExecuteBatchAsync(
+                [new BatchStep { Action = "drag", FromX = 0, FromY = 0, X = 5, Y = 5, ToX = 40, ToY = 40, CoordSpace = "screen" }],
+                snapshotAfter: false);
+            assert(!apiDragConflict.Success && apiDragConflict.ErrorCode == "invalid_argument" && input.DragCalls.Count == 0,
+                $"M06/R08 API batch drag conflict must fail invalid_argument, got {apiDragConflict.ErrorCode}");
+
+            // 6. Protected mode continues to forbid drag (both MCP and public API)
+            var (ps, _, _, _, pInput, _) = CreateHarness();
+            assert(ps.ProtectForeground("0x1001") == null, "Bind protected window");
+            var pMcp = new McpServer(ps);
+            var (pDragErr, pDrag, pDragTxt) = await CallMcpAsync(pMcp, "winpilot_drag",
+                """{"fromX":0,"fromY":0,"toX":10,"toY":10,"coordSpace":"screen"}""");
+            assert(pDragErr && pDrag.GetProperty("errorCode").GetString() == "protected_background" && pInput.Calls.Count == 0,
+                $"Protected MCP winpilot_drag must remain blocked, got {pDragTxt}");
+
+            var (pBatchErr, pBatch, pBatchTxt) = await CallMcpAsync(pMcp, "winpilot_batch",
+                """{"snapshotId":"snap_1","steps":[{"action":"drag","x":0,"y":0,"toX":10,"toY":10}]}""");
+            assert(pBatchErr && pBatch.GetProperty("errorCode").GetString() == "protected_background" && pInput.Calls.Count == 0,
+                $"Protected MCP batch drag must remain blocked, got {pBatchTxt}");
+
+            var pApiDrag = ps.Drag(0, 0, 10, 10, coordSpace: "screen");
+            assert(!pApiDrag.Success && pApiDrag.ErrorCode == "protected_background" && pInput.Calls.Count == 0,
+                $"Protected API Drag must remain blocked, got {pApiDrag.ErrorCode}");
+        });
+
+        await runAsync("M09: Explicit coordSpace='snapshot' without a snapshot is rejected instead of falling back to screen; legal screen/window/default usages remain compatible", async () =>
+        {
+            var (session, wins, _, _, input, hud) = CreateHarness();
+            var mcp = new McpServer(session);
+
+            // 1. No snapshot yet: explicit coordSpace="snapshot" click(20,10) MUST be rejected via MCP and public API
+            var (snapClickErr, snapClick, snapClickTxt) = await CallMcpAsync(mcp, "winpilot_click",
+                """{"x":20,"y":10,"coordSpace":"snapshot"}""");
+            assert(snapClickErr && !snapClick.GetProperty("success").GetBoolean() &&
+                snapClick.GetProperty("errorCode").GetString() == "snapshot_required" && input.Calls.Count == 0,
+                $"M09 MCP explicit snapshot click without snapshot must fail snapshot_required, got {snapClickTxt}");
+
+            var apiSnapClick = session.Click(x: 20, y: 10, coordSpace: "snapshot");
+            assert(!apiSnapClick.Success && apiSnapClick.ErrorCode == "snapshot_required" && input.Calls.Count == 0,
+                $"M09 API explicit snapshot click without snapshot must fail snapshot_required, got {apiSnapClick.ErrorCode}");
+
+            // Explicit coordSpace="snapshot" drag without snapshot also rejected
+            var (snapDragErr, snapDrag, snapDragTxt) = await CallMcpAsync(mcp, "winpilot_drag",
+                """{"fromX":0,"fromY":0,"toX":20,"toY":10,"coordSpace":"snapshot"}""");
+            assert(snapDragErr && snapDrag.GetProperty("errorCode").GetString() == "snapshot_required" && input.Calls.Count == 0,
+                $"M09 MCP explicit snapshot drag without snapshot must fail snapshot_required, got {snapDragTxt}");
+
+            // Batch with step 1 explicit coordSpace="snapshot" and no snapshot blocks entire batch BEFORE step 0!
+            wins.Calls.Clear();
+            int leasesBefore = hud.LeaseAcquireCount;
+            var (snapBatchErr, snapBatch, snapBatchTxt) = await CallMcpAsync(mcp, "winpilot_batch",
+                """{"snapshotAfter":false,"focusPolicy":{"scope":"batch"},"steps":[{"action":"hotkey","keys":"Enter","delayAfterMs":0},{"action":"click","x":20,"y":10,"coordSpace":"snapshot","delayAfterMs":0}]}""");
+            assert(snapBatchErr && snapBatch.GetProperty("errorCode").GetString() == "snapshot_required" &&
+                snapBatch.GetProperty("completedSteps").GetInt32() == 0 &&
+                input.Calls.Count == 0 && wins.Calls.Count == 0 && hud.LeaseAcquireCount == leasesBefore,
+                $"M09 batch missing snapshot frame must block entire batch with zero side effects, got {snapBatchTxt}");
+
+            // 2. Legal coordSpace="screen" (including explicit 0,0) works with no snapshot
+            input.Calls.Clear();
+            var (scrErr, scr, scrTxt) = await CallMcpAsync(mcp, "winpilot_click",
+                """{"x":0,"y":0,"coordSpace":"screen"}""");
+            assert(!scrErr && scr.GetProperty("success").GetBoolean() && input.Calls.Contains("click:0x00002002:0,0:left"),
+                $"M09 screen (0,0) click must succeed, got {scrTxt}, calls={string.Join(",", input.Calls)}");
+
+            // 3. Legal coordSpace="window" works with no snapshot (Window B bounds start at 100,100)
+            input.Calls.Clear();
+            var (winErr, winRes, winTxt) = await CallMcpAsync(mcp, "winpilot_click",
+                """{"x":20,"y":10,"coordSpace":"window","window":"AppB"}""");
+            assert(!winErr && winRes.GetProperty("success").GetBoolean() && input.Calls.Contains("click:0x00002002:120,110:left"),
+                $"M09 window-relative (20,10) on AppB(100,100) must map to 120,110, got {winTxt}, calls={string.Join(",", input.Calls)}");
+
+            // 4. Historical default usage (omitted coordSpace, no snapshot) remains compatible
+            input.Calls.Clear();
+            var defApi = session.Click(x: 20, y: 10);
+            assert(defApi.Success && input.Calls.Contains("click:0x00002002:20,10:left"),
+                $"M09 historical default click(20,10) must remain compatible, got ok={defApi.Success}, calls={string.Join(",", input.Calls)}");
+
+            input.Calls.Clear();
+            var (defMcpErr, defMcp, defMcpTxt) = await CallMcpAsync(mcp, "winpilot_click", """{"x":20,"y":10}""");
+            assert(!defMcpErr && defMcp.GetProperty("success").GetBoolean() && input.Calls.Contains("click:0x00002002:20,10:left"),
+                $"M09 MCP omitted coordSpace click(20,10) must remain compatible, got {defMcpTxt}");
+
+            // 5. After taking snapA (AppA), explicit coordSpace="snapshot" succeeds on AppA, while targeting AppB (no snapshot for B) is still rejected
+            var snapA = await session.SnapshotAsync(new SnapshotOptions { Window = "AppA", IncludeScreenshot = false, IncludeOcr = "never" });
+            input.Calls.Clear();
+            var (crossErr, crossRes, crossTxt) = await CallMcpAsync(mcp, "winpilot_click",
+                """{"x":20,"y":10,"coordSpace":"snapshot","window":"AppB"}""");
+            assert(crossErr && crossRes.GetProperty("errorCode").GetString() == "snapshot_required" && input.Calls.Count == 0,
+                $"M09 explicit snapshot click on AppB with only snapA must fail snapshot_required, got {crossTxt}");
+
+            var (validSnapErr, validSnap, validSnapTxt) = await CallMcpAsync(mcp, "winpilot_click",
+                $$$"""{"x":20,"y":10,"coordSpace":"snapshot","snapshotId":"{{{snapA.SnapshotId}}}"}""");
+            assert(!validSnapErr && validSnap.GetProperty("success").GetBoolean() && input.Calls.Contains("click:0x00001001:20,10:left"),
+                $"M09 explicit snapshot click with matching snapA must succeed, got {validSnapTxt}");
+        });
+    }
+
+    private static async Task<(bool isError, JsonElement payload, string rawText)> CallMcpAsync(McpServer mcp, string toolName, string argsJson)
+    {
+        var reqParams = new JsonObject
+        {
+            ["name"] = toolName,
+            ["arguments"] = JsonNode.Parse(argsJson)
+        };
+        var resNode = await mcp.HandleToolCallAsync(reqParams);
+        bool isError = resNode["isError"]?.GetValue<bool>() ?? false;
+        string rawText = resNode["content"]?[0]?["text"]?.GetValue<string>() ?? string.Empty;
+        string firstLine = rawText.Split('\n')[0];
+        var payload = JsonSerializer.Deserialize<JsonElement>(firstLine);
+        return (isError, payload, rawText);
     }
 }
